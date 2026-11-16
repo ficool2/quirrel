@@ -2637,6 +2637,35 @@ bool CodeGenVisitor::IsGlobalConstant(const SQObject &name, SQObjectPtr &e)
     return false;
 }
 
+// Field access on a constant can only be folded when the container is plain data.
+// A constant instance or class (e.g. a native object bound into a module)
+// can have getters that return a different value every time they're read
+bool CodeGenVisitor::isConstContainerAccess(Expr *expr) {
+    Expr *root = expr;
+    while (root->op() == TO_GETFIELD || root->op() == TO_GETSLOT || root->op() == TO_PAREN) {
+        if (root->op() == TO_PAREN)
+            root = static_cast<UnExpr *>(root)->argument();
+        else
+            root = root->asAccessExpr()->receiver();
+    }
+
+    if (root->op() != TO_ID)
+        return true;
+
+    SQObjectPtr c;
+    if (!IsConstant(_fs->CreateString(root->asId()->name()), c))
+        return true;
+
+    switch (sq_type(c)) {
+        case OT_INSTANCE:
+        case OT_CLASS:
+        case OT_USERDATA:
+            return false;
+        default:
+            return true;
+    }
+}
+
 bool CodeGenVisitor::isConstEvaluable(Expr *expr) {
     switch (expr->op()) {
     case TO_PAREN:
@@ -2678,11 +2707,11 @@ bool CodeGenVisitor::isConstEvaluable(Expr *expr) {
     }
 
     case TO_GETFIELD:
-        return isConstEvaluable(expr->asGetField()->receiver());
+        return isConstEvaluable(expr->asGetField()->receiver()) && isConstContainerAccess(expr);
 
     case TO_GETSLOT: {
         GetSlotExpr *gs = expr->asGetSlot();
-        return isConstEvaluable(gs->receiver()) && isConstEvaluable(gs->key());
+        return isConstEvaluable(gs->receiver()) && isConstEvaluable(gs->key()) && isConstContainerAccess(expr);
     }
 
     default:

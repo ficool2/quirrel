@@ -273,6 +273,7 @@ RootBlock* SQParser::parse()
             rootBlock->addStatement(parseStatement());
             if(_lex._prevtoken != '}' && _lex._prevtoken != ';') OptionalSemicolon();
         }
+        appendExportReturn(rootBlock);
         rootBlock->setSpanEnd(_lex.currentPos());
         return rootBlock;
     }
@@ -354,7 +355,10 @@ Statement* SQParser::parseStatement(bool closeframe)
         }
 
         if (isReturn) {
-            return newNode<ReturnStatement>(keywordSpan, arg);
+            ReturnStatement *ret = newNode<ReturnStatement>(keywordSpan, arg);
+            if (_depth == 1 && !_rootReturn)
+                _rootReturn = ret;
+            return ret;
         } else {
             return newNode<YieldStatement>(keywordSpan, arg);
         }
@@ -427,6 +431,11 @@ Statement* SQParser::parseStatement(bool closeframe)
         break;
     }
     default: {
+        // Check for contextual 'export' keyword
+        if (_depth == 1 && _token == TK_IDENTIFIER && strcmp(_lex._svalue, "export") == 0) {
+            result = parseExportStatement();
+            break;
+        }
         // Check for contextual import keywords to switch parsing mode
         if (_are_imports_still_allowed && _token == TK_IDENTIFIER) {
             if (strcmp(_lex._svalue, "import") == 0 || strcmp(_lex._svalue, "from") == 0) {
@@ -2047,6 +2056,90 @@ Id* SQParser::generateSurrogateFunctionName()
     char buf[maxLen];
     scsprintf(buf, maxLen, "(%s:%d)", rightSlash ? (rightSlash + 1) : fileName, lineNum);
     return newId(buf);
+}
+
+
+void SQParser::addExport(const char *name, SourceSpan span)
+{
+    for (auto &e : _exports)
+        if (strcmp(e.first, name) == 0)
+            throwError("duplicate export '%s'", name);
+    _exports.push_back({ name, span });
+}
+
+void SQParser::addExport(Id *nameId)
+{
+    addExport(nameId->name(), nameId->sourceSpan());
+}
+
+Statement* SQParser::parseExportStatement()
+{
+    SourceSpan exportSpan = _lex.tokenSpan();
+    Lex();
+
+    switch (_token) {
+    case TK_LET:
+    case TK_LOCAL: {
+        Decl *d = parseLocalDeclStatement();
+        if (d->op() == TO_VAR) {
+            addExport(d->asVarDecl()->nameId());
+        } else {
+            for (VarDecl *v : static_cast<DeclGroup *>(d)->declarations())
+                addExport(v->nameId());
+        }
+        return d;
+    }
+    case TK_FUNCTION:
+    case TK_ASYNC: {
+        SourceLoc start = _lex.tokenStart();
+        bool isAsync = _token == TK_ASYNC;
+        if (isAsync) {
+            Lex();
+            if (_token != TK_FUNCTION)
+                throwError("expected function");
+        }
+        Decl *d = parseLocalFunctionExprStmt(false, start, isAsync);
+        addExport(d->asVarDecl()->nameId());
+        return d;
+    }
+    case TK_CLASS: {
+        Decl *d = parseLocalClassExprStmt(false, _lex.tokenStart());
+        addExport(d->asVarDecl()->nameId());
+        return d;
+    }
+    case TK_CONST: {
+        ConstDecl *d = parseConstStatement(false);
+        addExport(d->name(), d->sourceSpan());
+        return d;
+    }
+    case TK_ENUM: {
+        EnumDecl *d = parseEnumStatement(false);
+        addExport(d->name(), d->sourceSpan());
+        return d;
+    }
+    default:
+        throwError("export can be applied to let, local, function, class, const and enum only");
+    }
+    return nullptr;
+}
+
+void SQParser::appendExportReturn(RootBlock *root)
+{
+    if (_exports.empty())
+        return;
+
+    if (_rootReturn)
+        _ctx.throwError(_rootReturn, "module uses 'export'. it cannot also return a value at top level");
+
+    SourceLoc end = _lex.currentPos();
+    TableExpr *table = newNode<TableExpr>(arena(), end);
+    for (auto &e : _exports) {
+        LiteralExpr *key = newNode<LiteralExpr>(e.second, e.first);
+        Id *value = newNode<Id>(e.second, e.first);
+        table->addMember(key, value);
+    }
+    table->setSpanEnd(end);
+    root->addStatement(newNode<ReturnStatement>(SourceSpan{ end, end }, table));
 }
 
 

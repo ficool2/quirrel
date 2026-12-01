@@ -3,6 +3,7 @@
 #include "sqpcheader.h"
 #ifndef NO_COMPILER
 #include <algorithm>
+#include <vector>
 #include "lexer.h"
 #include "lex_tokens.h"
 #include "sqvm.h"
@@ -125,6 +126,10 @@ public:
     ConstDecl* parseConstStatement(bool global, SourceLoc globalStart = SourceLoc::invalid());
     ConstDecl* parseConstFunctionExprStmt(bool global, SourceLoc globalStart = SourceLoc::invalid());
     EnumDecl* parseEnumStatement(bool global, SourceLoc globalStart = SourceLoc::invalid());
+    Statement* parseExportStatement();
+    void addExport(Id *nameId);
+    void addExport(const char *name, SourceSpan span);
+    void appendExportReturn(RootBlock *root);
     TryStatement* parseTryCatchStatement();
     Id* generateSurrogateFunctionName();
     FunctionExpr* FunctionExp(bool lambda);
@@ -149,6 +154,8 @@ private:
     SQUnsignedInteger _lang_features;
     SQVM *_vm;
     bool _are_imports_still_allowed = true;
+    std::vector<std::pair<const char *, SourceSpan>> _exports;
+    const ReturnStatement *_rootReturn = nullptr;
     uint32_t _foreachDestrCounter = 0;
 };
 

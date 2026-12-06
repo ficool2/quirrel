@@ -60,7 +60,7 @@ bool SQVM::BW_OP(SQUnsignedInteger op,SQObjectPtr &trg,const SQObjectPtr &o1,con
 { \
     SQInteger tmask = sq_type(o1)|sq_type(o2); \
     switch(tmask) { \
-        case OT_INTEGER: trg = _integer(o1) op _integer(o2);break; \
+        case OT_INTEGER: trg = (SQInteger)((SQUnsignedInteger)_integer(o1) op (SQUnsignedInteger)_integer(o2));break; /* wraps */ \
         case (OT_FLOAT|OT_INTEGER): \
         case (OT_FLOAT): trg = tofloat(o1) op tofloat(o2); break; \
         default: _GUARD(ARITH_OP((#op)[0],trg,o1,o2)); break;\
@@ -99,13 +99,14 @@ bool SQVM::ARITH_OP(SQUnsignedInteger op,SQObjectPtr &trg,const SQObjectPtr &o1,
         case OT_INTEGER:{
             SQInteger res, i1 = _integer(o1), i2 = _integer(o2);
             switch(op) {
-            case '+': res = i1 + i2; break;
-            case '-': res = i1 - i2; break;
+            // this is done unsigned to avoid signed overflow UB
+            case '+': res = (SQInteger)((SQUnsignedInteger)i1 + (SQUnsignedInteger)i2); break;
+            case '-': res = (SQInteger)((SQUnsignedInteger)i1 - (SQUnsignedInteger)i2); break;
             case '/': if (i2 == 0) { Raise_Error("integer division by zero"); return false; }
                     else if (i2 == -1 && i1 == MIN_SQ_INTEGER) { Raise_Error("integer overflow"); return false; }
                     res = i1 / i2;
                     break;
-            case '*': res = i1 * i2; break;
+            case '*': res = (SQInteger)((SQUnsignedInteger)i1 * (SQUnsignedInteger)i2); break;
             case '%': if (i2 == 0) { Raise_Error("integer modulo by zero"); return false; }
                     else if (i2 == -1) { res = 0; break; }
                     res = i1 % i2;
@@ -229,7 +230,7 @@ bool SQVM::NEG_OP(SQObjectPtr &trg,const SQObjectPtr &o)
 {
     switch(sq_type(o)) {
     case OT_INTEGER:
-        trg = -_integer(o);
+        trg = (SQInteger)(0 - (SQUnsignedInteger)_integer(o));
         return true;
     case OT_FLOAT:
         trg = -_float(o);
@@ -1607,7 +1608,7 @@ exception_restore:
             case _OP_INCL: {
                 SQObjectPtr &a = STK(arg1);
                 if(sq_type(a) == OT_INTEGER) {
-                    a._unVal.nInteger = _integer(a) + sarg3;
+                    a._unVal.nInteger = (SQInteger)((SQUnsignedInteger)_integer(a) + (SQUnsignedInteger)sarg3);
                 }
                 else {
                     SQObjectPtr o(sarg3);
@@ -1622,7 +1623,7 @@ exception_restore:
                 SQObjectPtr &a = STK(arg1);
                 if(sq_type(a) == OT_INTEGER) {
                     TARGET = a;
-                    a._unVal.nInteger = _integer(a) + sarg3;
+                    a._unVal.nInteger = (SQInteger)((SQUnsignedInteger)_integer(a) + (SQUnsignedInteger)sarg3);
                 }
                 else {
                     SQObjectPtr o(sarg3);

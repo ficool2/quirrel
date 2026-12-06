@@ -102,8 +102,8 @@ class IndentedTreeRenderer : public Visitor {
         case TO_SHLEQ: return "<<=";
         case TO_SHREQ: return ">>=";
         case TO_USHREQ: return ">>>=";
-        case TO_STATIC_MEMO: return "STATIC_MEMO";
         case TO_INLINE_CONST: return "INLINE_CONST";
+        case TO_SPREAD: return "...";
         case TO_PAREN: return "(";
         default: return "<UNKNOWN_OP>";
         }
@@ -199,7 +199,7 @@ public:
             case TO_CLONE:
             case TO_PAREN:
             case TO_DELETE:
-            case TO_STATIC_MEMO:
+            case TO_SPREAD:
             case TO_INLINE_CONST: {
                 UnExpr* expr = static_cast<UnExpr*>(node);
                 writeIndentedFmtString("UnExpr '%s'%s\n", treeopToStr(expr->op()), loc);
@@ -611,11 +611,6 @@ public:
                 break;
             }
 
-            case TO_BASE: {
-                writeIndentedFmtString("BaseExpr%s\n", loc);
-                break;
-            }
-
             case TO_EXPR_STMT: {
                 ExprStatement* estmt = static_cast<ExprStatement*>(node);
                 writeIndentedFmtString("ExprStatement%s\n", loc);
@@ -714,6 +709,10 @@ public:
                 writeIndentedFmtString("TableExpr%s\n", loc);
                 ++_indent;
                 for (auto& m : tbl->members()) {
+                    if (m.isSpread()) {
+                        m.value->visit(this);
+                        continue;
+                    }
                     writeIndentedFmtString("Field\n");
                     ++_indent;
                     writeIndentedFmtString("Key\n");

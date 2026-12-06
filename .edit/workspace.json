@@ -1,0 +1,16 @@
+{
+  "fileTree": {
+    "visible": true,
+    "scroll": {"x": 0, "y": 0},
+    "expanded": []
+  },
+  "findInFiles": {"exclude": ""},
+  "git": {"hidden": []},
+  "build": {"config": ""},
+  "launch": {"config": "", "buildFirst": true},
+  "debug": {"enabled": true, "breakpoints": []},
+  "tabs": [
+    {"path": "squirrel/compiler/codegen.cpp", "cursor": {"x": 20, "y": 12}, "scroll": {"x": 0, "y": 0}}
+  ],
+  "activeTab": 0
+}

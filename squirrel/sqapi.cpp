@@ -16,6 +16,7 @@
 #include "compiler/arena.h"
 #include "compiler/ast.h"
 #include "ast_tools/ast_indent_render.h"
+#include "ast_tools/ast_json_render.h"
 #include "compiler/static_analyzer/analyzer.h"
 #include "compiler/static_analyzer/config.h"
 
@@ -193,15 +194,11 @@ void sq_close(HSQUIRRELVM v)
 SQRESULT sq_compile(HSQUIRRELVM v, const char *s, SQInteger size, const char *sourcename, SQBool raiseerror, const HSQOBJECT *bindings)
 {
     SQObjectPtr o;
-#ifndef NO_COMPILER
     if (Compile(v, s, size, bindings, sourcename, o, raiseerror ? true : false)) {
         v->Push(SQObjectPtr(SQClosure::Create(_ss(v), _funcproto(o))));
         return SQ_OK;
     }
     return SQ_ERROR;
-#else
-    return sq_throwerror(v,"this is a no compiler build");
-#endif
 }
 
 void sq_lineinfo_in_expressions(HSQUIRRELVM v, SQBool enable)
@@ -423,8 +420,7 @@ static SQRESULT rawset_impl(HSQUIRRELVM v, const SQObjectPtr &self,
         _table(self)->NewSlot(key, val);
         return SQ_OK;
     case OT_CLASS:
-        _class(self)->NewSlot(_ss(v), key, val, false);
-        return SQ_OK;
+        return _class(self)->NewSlot(_ss(v), key, val, false) ? SQ_OK : SQ_ERROR;
     case OT_INSTANCE:
         return _instance(self)->Set(key, val) == SLOT_STATUS_OK ? SQ_OK : SQ_ERROR;
     case OT_ARRAY:
@@ -782,7 +778,16 @@ SQRESULT sq_setnativeclosuredocstring(HSQUIRRELVM v,SQInteger idx,const char *do
     assert(docstring);
     SQObject o = stack_get(v, idx);
     if(sq_isnativeclosure(o)) {
-        _nativeclosure(o)->_docstring = SQString::Create(_ss(v), docstring);
+#if SQ_STORE_DOC_OBJECTS
+        SQNativeClosure *nc = _nativeclosure(o);
+        SQString *decl = _ss(v)->GetNativeDeclString(nc->_docstring_id);
+        SQDocStringId id = _ss(v)->AddNativeStrings(docstring, decl ? decl->_val : NULL);
+        if (id == 0)
+            return sq_throwerror(v, "too many docstrings in the shared state");
+        nc->_docstring_id = id;
+#else
+        (void)docstring;
+#endif
         return SQ_OK;
     }
     return sq_throwerror(v,"the object is not a nativeclosure");
@@ -793,7 +798,16 @@ SQRESULT sq_setnativeclosuredeclstring(HSQUIRRELVM v,SQInteger idx,const char *d
     assert(declstring);
     SQObject o = stack_get(v, idx);
     if(sq_isnativeclosure(o)) {
-        _nativeclosure(o)->_declstring = SQString::Create(_ss(v), declstring);
+#if SQ_STORE_DOC_OBJECTS
+        SQNativeClosure *nc = _nativeclosure(o);
+        SQString *doc = _ss(v)->GetDocString(nc->_docstring_id);
+        SQDocStringId id = _ss(v)->AddNativeStrings(doc ? doc->_val : NULL, declstring);
+        if (id == 0)
+            return sq_throwerror(v, "too many docstrings in the shared state");
+        nc->_docstring_id = id;
+#else
+        (void)declstring;
+#endif
         return SQ_OK;
     }
     return sq_throwerror(v,"the object is not a nativeclosure");
@@ -814,21 +828,30 @@ SQRESULT sq_setobjectdocstring(HSQUIRRELVM v, const HSQOBJECT *obj, const char *
 {
     assert(obj);
     assert(docstring);
-    if (sq_isclass(*obj) || sq_istable(*obj) || sq_isnativeclosure(*obj) || sq_isclosure(*obj)) {
-        SQObjectPtr docValue(SQString::Create(_ss(v), docstring));
-        SQObjectPtr docKey;
-        docKey._type = OT_USERPOINTER;
+    if (sq_isclass(*obj) || sq_isnativeclosure(*obj) || sq_isclosure(*obj)) {
+#if SQ_STORE_DOC_OBJECTS
+        SQDocStringId id;
         if (sq_isnativeclosure(*obj)) {
-            _nativeclosure(*obj)->_docstring = docValue;
-            return SQ_OK;
+            SQNativeClosure *nc = _nativeclosure(*obj);
+            SQString *decl = _ss(v)->GetNativeDeclString(nc->_docstring_id);
+            id = _ss(v)->AddNativeStrings(docstring, decl ? decl->_val : NULL);
         }
-        docKey._unVal.pUserPointer =
-            sq_isclass(*obj) || sq_istable(*obj) ? (void *)_userpointer(*obj) :
-            sq_isclosure(*obj) ? (void *)_closure(*obj)->_function : NULL;
-        _table(_ss(v)->doc_objects)->NewSlot(docKey, docValue);
+        else
+            id = _ss(v)->AddDocString(docstring);
+        if (id == 0)
+            return sq_throwerror(v, "too many docstrings in the shared state");
+        if (sq_isclass(*obj))
+            _class(*obj)->_docstring_id = id;
+        else if (sq_isnativeclosure(*obj))
+            _nativeclosure(*obj)->_docstring_id = id;
+        else
+            _closure(*obj)->_function->_docstring_id = id;
+#else
+        (void)docstring;
+#endif
         return SQ_OK;
     }
-    return sq_throwerror(v,"the object is not a table, class or function");
+    return sq_throwerror(v,"the object is not a class or function");
 }
 
 SQRESULT sq_setparamscheck(HSQUIRRELVM v,SQInteger nparamscheck,const char *typemask)
@@ -864,6 +887,7 @@ SQRESULT sq_new_closure_slot_from_decl_string(HSQUIRRELVM v, SQFUNCTION func, SQ
 //  sq_newslot(v, -3, SQFalse);
 
     SQNativeClosure *nc = SQNativeClosure::Create(_ss(v), func, nfreevars);
+    SQObjectPtr closure(nc);
 
     for(SQUnsignedInteger i = 0; i < nfreevars; i++) {
         nc->_outervalues[i] = v->Top();
@@ -889,6 +913,7 @@ SQRESULT sq_new_closure_slot_from_decl_string(HSQUIRRELVM v, SQFUNCTION func, SQ
     nc->_name = ft.functionName;
     nc->_purefunction = ft.pure;
     nc->_nodiscard = ft.nodiscard;
+    nc->_isfastcall = ft.fastcall;
 
     nc->_typecheck.resize(ft.argTypeMask.size() + 1);
     nc->_typecheck[0] = ft.objectTypeMask;
@@ -904,16 +929,17 @@ SQRESULT sq_new_closure_slot_from_decl_string(HSQUIRRELVM v, SQFUNCTION func, SQ
     nc->_result_type_mask = ft.returnTypeMask;
 
 #if SQ_STORE_DOC_OBJECTS
-    if (docstring) {
-        nc->_docstring = SQString::Create(_ss(v), docstring);
+    SQDocStringId id = _ss(v)->AddNativeStrings(docstring, function_decl);
+    if (id == 0) {
+        v->Pop();
+        return sq_throwerror(v, "too many docstrings in the shared state");
     }
-
-    nc->_declstring = SQString::Create(_ss(v), function_decl);
+    nc->_docstring_id = id;
 #else
     (void)(docstring);
 #endif
 
-    v->Push(SQObjectPtr(nc));
+    v->Push(closure);
 
     //printf("%s: typecheck.size() = %d, nparamscheck = %d\n", function_decl,
     //    int(nc->_typecheck.size()), int(nc->_nparamscheck));
@@ -941,10 +967,6 @@ SQRESULT sq_bindenv(HSQUIRRELVM v,SQInteger idx)
         __ObjRelease(c->_env);
         c->_env = w;
         __ObjAddRef(c->_env);
-        if(_closure(o)->_base) {
-            c->_base = _closure(o)->_base;
-            __ObjAddRef(c->_base);
-        }
         ret = c;
     }
     else { //then must be a native closure
@@ -970,7 +992,7 @@ SQRESULT sq_getclosurename(HSQUIRRELVM v,SQInteger idx)
         v->Push(_nativeclosure(o)->_name);
     }
     else { //closure
-        v->Push(_closure(o)->_function->_name);
+        v->Push(_closure(o)->_function->GetName());
     }
     return SQ_OK;
 }
@@ -1331,13 +1353,20 @@ void sq_settop(HSQUIRRELVM v, SQInteger newtop)
 
 void sq_pop(HSQUIRRELVM v, SQInteger nelemstopop)
 {
-    assert(v->_top >= nelemstopop);
+    SQInteger avail = v->_top - v->_stackbase;
+    if (SQ_UNLIKELY(nelemstopop > avail)) {
+        assert(!"sq_pop: stack underflow");
+        nelemstopop = avail > 0 ? avail : 0;
+    }
     v->Pop(nelemstopop);
 }
 
 void sq_poptop(HSQUIRRELVM v)
 {
-    assert(v->_top >= 1);
+    if (SQ_UNLIKELY(v->_top - v->_stackbase < 1)) {
+        assert(!"sq_poptop: stack underflow");
+        return;
+    }
     v->Pop();
 }
 
@@ -1349,8 +1378,9 @@ void sq_remove(HSQUIRRELVM v, SQInteger idx)
 
 SQInteger sq_cmp(HSQUIRRELVM v)
 {
-    SQInteger res;
-    v->ObjCmp(stack_get(v, -1), stack_get(v, -2),res);
+    SQInteger res = 0;
+    if (!v->ObjCmp(stack_get(v, -1), stack_get(v, -2), res))
+        return 0;
     return res;
 }
 
@@ -1426,6 +1456,10 @@ SQRESULT sq_rawset(HSQUIRRELVM v,SQInteger idx)
     }
 
     SQObjectType tp = sq_type(self);
+    if (tp == OT_CLASS && _class(self)->isLocked()) {
+        v->Pop(2);
+        return sq_throwerror(v, "trying to modify a class that has already been instantiated, inherited or is locked manually");
+    }
     if (tp == OT_TABLE || tp == OT_CLASS || tp == OT_INSTANCE || tp == OT_ARRAY) {
         v->Raise_IdxError(v->GetUp(-2));
         return SQ_ERROR;
@@ -1450,37 +1484,6 @@ SQRESULT sq_newmember(HSQUIRRELVM v,SQInteger idx,SQBool bstatic)
 }
 
 
-SQRESULT sq_setdelegate(HSQUIRRELVM v,SQInteger idx)
-{
-    SQObjectPtr &self = stack_get(v, idx);
-    SQObjectPtr &mt = v->GetUp(-1);
-    SQObjectType type = sq_type(self);
-    switch(type) {
-    case OT_TABLE:
-        if(sq_type(mt) == OT_TABLE) {
-            if(!_table(self)->SetDelegate(_table(mt))) {
-                return sq_throwerror(v, "delagate cycle");
-            }
-            v->Pop();
-        }
-        else if(sq_type(mt)==OT_NULL) {
-            _table(self)->SetDelegate(NULL); v->Pop(); }
-        else return sq_aux_invalidtype(v,type);
-        break;
-    case OT_USERDATA:
-        if(sq_type(mt)==OT_TABLE) {
-            _userdata(self)->SetDelegate(_table(mt)); v->Pop(); }
-        else if(sq_type(mt)==OT_NULL) {
-            _userdata(self)->SetDelegate(NULL); v->Pop(); }
-        else return sq_aux_invalidtype(v, type);
-        break;
-    default:
-            return sq_aux_invalidtype(v, type);
-        break;
-    }
-    return SQ_OK;
-}
-
 SQRESULT sq_rawdeleteslot(HSQUIRRELVM v,SQInteger idx,SQBool pushval)
 {
     v->ValidateThreadAccess();
@@ -1504,26 +1507,6 @@ SQRESULT sq_rawdeleteslot(HSQUIRRELVM v,SQInteger idx,SQBool pushval)
     else
         v->Pop();
     return SQ_OK;
-}
-
-SQRESULT sq_getdelegate(HSQUIRRELVM v,SQInteger idx)
-{
-    v->ValidateThreadAccess();
-
-    SQObjectPtr &self=stack_get(v,idx);
-    switch(sq_type(self)){
-    case OT_TABLE:
-    case OT_USERDATA:
-        if(!_delegable(self)->_delegate){
-            v->PushNull();
-            break;
-        }
-        v->Push(SQObjectPtr(_delegable(self)->_delegate));
-        break;
-    default: return sq_throwerror(v,"wrong type"); break;
-    }
-    return SQ_OK;
-
 }
 
 SQRESULT sq_get(HSQUIRRELVM v,SQInteger idx)
@@ -1576,8 +1559,8 @@ const char *sq_getlocal(HSQUIRRELVM v,SQUnsignedInteger level,SQUnsignedInteger 
         SQClosure *c=_closure(ci._closure);
         SQFunctionProto *func=c->_function;
         if(func->_noutervalues > (SQInteger)idx) {
-            v->Push(*_outer(c->_outervalues[idx])->_valptr);
-            return _stringval(func->_outervalues[idx]._name);
+            v->Push(c->OuterValue(idx));
+            return func->_outervalues[idx]._name->_val;
         }
         idx -= func->_noutervalues;
         return func->GetLocal(v,stackbase,idx,(SQInteger)(ci._ip-func->_instructions));
@@ -1621,14 +1604,17 @@ void sq_getlasterror(HSQUIRRELVM v)
 
 SQRESULT sq_reservestack(HSQUIRRELVM v,SQInteger nsize)
 {
-    if (((SQUnsignedInteger)v->_top + nsize) > v->_stack.size()) {
+    if (nsize < 0)
+        return sq_throwerror(v, "stack reservation size must not be negative");
+    if (v->_top > MAX_SQ_STACK_SIZE || nsize > MAX_SQ_STACK_SIZE - v->_top)
+        return sq_throwerror(v, "stack overflow, cannot resize stack");
+
+    SQInteger newtop = v->_top + nsize;
+    if ((SQUnsignedInteger)newtop > v->_stack.size()) {
         if(v->_nmetamethodscall) {
             return sq_throwerror(v,"cannot resize stack while in a metamethod");
         }
-        if(nsize < 0 || v->_top + nsize > MAX_SQ_STACK_SIZE) {
-            return sq_throwerror(v,"stack overflow, cannot resize stack");
-        }
-        v->_stack.resize(v->_stack.size() + ((v->_top + nsize) - v->_stack.size()));
+        v->_stack.resize(newtop);
         v->RelocateOuters();
     }
     return SQ_OK;
@@ -1658,6 +1644,11 @@ SQRESULT sq_resume(HSQUIRRELVM v,SQBool retval,SQBool invoke_err_handler)
 SQRESULT sq_call(HSQUIRRELVM v,SQInteger params,SQBool retval,SQBool invoke_err_handler)
 {
     v->ValidateThreadAccess();
+
+    if (SQ_UNLIKELY(params < 0 || params + 1 > v->_top - v->_stackbase)) {
+        assert(!"sq_call: params exceed stack");
+        return SQ_ERROR;
+    }
 
     SQObjectPtr res;
     if(!v->Call(v->GetUp(-(params+1)),params,v->_top-params,res,invoke_err_handler?true:false)){
@@ -1810,9 +1801,8 @@ const char *sq_getfreevariable(HSQUIRRELVM v,SQInteger idx,SQUnsignedInteger nva
         SQClosure *clo = _closure(self);
         SQFunctionProto *fp = clo->_function;
         if(((SQUnsignedInteger)fp->_noutervalues) > nval) {
-            v->Push(*(_outer(clo->_outervalues[nval])->_valptr));
-            SQOuterVar &ov = fp->_outervalues[nval];
-            name = _stringval(ov._name);
+            v->Push(clo->OuterValue(nval));
+            name = fp->_outervalues[nval]._name->_val;
         }
                     }
         break;
@@ -1837,7 +1827,7 @@ SQRESULT sq_setfreevariable(HSQUIRRELVM v,SQInteger idx,SQUnsignedInteger nval)
     case OT_CLOSURE:{
         SQFunctionProto *fp = _closure(self)->_function;
         if(((SQUnsignedInteger)fp->_noutervalues) > nval){
-            *(_outer(_closure(self)->_outervalues[nval])->_valptr) = stack_get(v,-1);
+            _closure(self)->OuterValue(nval) = stack_get(v,-1);
         }
         else return sq_throwerror(v,"invalid free var index");
                     }
@@ -1930,9 +1920,13 @@ SQRESULT sq_getbyhandle(HSQUIRRELVM v,SQInteger idx,const HSQMEMBERHANDLE *handl
 
 SQRESULT sq_setbyhandle(HSQUIRRELVM v,SQInteger idx,const HSQMEMBERHANDLE *handle)
 {
+    SQObjectPtr &self = stack_get(v,idx);
+    if (self._flags & SQOBJ_FLAG_IMMUTABLE) {
+        v->Raise_Error("trying to modify immutable '%s'",GetTypeName(self));
+        return SQ_ERROR;
+    }
+    SQObjectPtr &newval = stack_get(v,-1);
     if (handle->_isNativeField) {
-        SQObjectPtr &self = stack_get(v,idx);
-        SQObjectPtr &newval = stack_get(v,-1);
         if (sq_type(self) != OT_INSTANCE)
             return sq_throwerror(v,"expected instance for native field");
         if (!_instance(self)->SetNativeField(handle->_index, newval))
@@ -1940,12 +1934,13 @@ SQRESULT sq_setbyhandle(HSQUIRRELVM v,SQInteger idx,const HSQMEMBERHANDLE *handl
         v->Pop();
         return SQ_OK;
     }
-    SQObjectPtr &self = stack_get(v,idx);
-    SQObjectPtr &newval = stack_get(v,-1);
     SQObjectPtr *val = NULL;
     if(SQ_FAILED(_getmemberbyhandle(v,self,handle,val))) {
         return SQ_ERROR;
     }
+    const SQClass *cls = sq_type(self) == OT_CLASS ? _class(self) : handle->_static ? _instance(self)->_class : nullptr;
+    if (cls && cls->isLocked())
+        return sq_throwerror(v,"trying to modify a class that has already been instantiated, inherited or is locked manually");
     *val = newval;
     v->Pop();
     return SQ_OK;
@@ -2009,9 +2004,9 @@ SQRESULT sq_next(HSQUIRRELVM v,SQInteger idx)
         return sq_throwerror(v,"cannot iterate a generator");
     }
     int faketojump;
-    if(!v->FOREACH_OP(o,realkey,val,refpos,666,faketojump))
+    if(!v->FOREACH_OP(o,realkey,val,refpos,SQVM::FOREACH_NO_MORE_ELEMENTS,faketojump))
         return SQ_ERROR;
-    if(faketojump != 666) {
+    if(faketojump != SQVM::FOREACH_NO_MORE_ELEMENTS) {
         v->Push(realkey);
         v->Push(val);
         return SQ_OK;
@@ -2031,6 +2026,11 @@ void sq_dumpast(HSQUIRRELVM v, SQCompilation::SqASTData *astData, bool nodesLoca
     rv.render(astData->root);
 }
 
+void sq_dumpastjson(HSQUIRRELVM v, SQCompilation::SqASTData *astData, SQStreamWriteFunc write, void *ud)
+{
+    JsonTreeRenderer(write, ud).render(astData->root, astData->sourceName, astData->comments);
+}
+
 void sq_dumpbytecode(HSQUIRRELVM v, HSQOBJECT obj, SQStreamWriteFunc write, void *ud, int instruction_index)
 {
     if (sq_isfunction(obj)) {
@@ -2042,16 +2042,6 @@ void sq_dumpbytecode(HSQUIRRELVM v, HSQOBJECT obj, SQStreamWriteFunc write, void
     }
     else {
         write("Object is not a FunctionProto", ud);
-    }
-}
-
-void sq_reset_static_memos(HSQUIRRELVM v, HSQOBJECT func)
-{
-    if (sq_isfunction(func)) {
-        ResetStaticMemos(_funcproto(func), _ss(v));
-    }
-    else if (sq_isclosure(func)) {
-        ResetStaticMemos(_closure(func)->_function, _ss(v));
     }
 }
 
@@ -2163,8 +2153,13 @@ SQRESULT sq_mark_pure_inplace(HSQUIRRELVM v, SQInteger idx)
 {
     SQObjectPtr &o = stack_get(v, idx);
     SQObjectType tp = sq_type(o);
-    if (tp == OT_CLOSURE)
+    if (tp == OT_CLOSURE) {
+        if (_closure(o)->_function->_isAsync) {
+            v->Raise_Error("an async function cannot be pure: each call starts a new task");
+            return SQ_ERROR;
+        }
         _closure(o)->_function->_purefunction = true;
+    }
     else if (tp == OT_NATIVECLOSURE)
         _nativeclosure(o)->_purefunction = true;
     else {

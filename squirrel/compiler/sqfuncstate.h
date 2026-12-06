@@ -5,7 +5,7 @@
 #include "squtils.h"
 #include "compilationcontext.h"
 
-namespace SQCompilation { class Expr; }
+namespace SQCompilation { class Expr; class VarDecl; }
 
 using namespace SQCompilation;
 
@@ -14,11 +14,22 @@ struct SQCompiletimeVarInfo
     char var_flags;
     SQUnsignedInteger32 type_mask;
     Expr *initializer;
+    const VarDecl *forward_decl;
+    // Inferred where a 'let' is defined: in a nested function the names of the initializer can mean other bindings
+    SQUnsignedInteger32 init_type_mask = ~0u;
 
-    SQCompiletimeVarInfo() { var_flags = 0; type_mask = ~0u; initializer = nullptr; }
+    SQCompiletimeVarInfo() : var_flags(0), type_mask(~0u), initializer(nullptr), forward_decl(nullptr) {}
 
-    SQCompiletimeVarInfo(char var_flags, SQUnsignedInteger32 type_mask, Expr *initializer) :
-        var_flags(var_flags), type_mask(type_mask), initializer(initializer) {}
+    SQCompiletimeVarInfo(char var_flags, SQUnsignedInteger32 type_mask, Expr *initializer,
+        const VarDecl *forward_decl = nullptr) :
+        var_flags(var_flags), type_mask(type_mask), initializer(initializer), forward_decl(forward_decl) {}
+
+    bool isForwardDeclaration() const { return forward_decl != nullptr; }
+    bool isUndefinedForwardDeclaration() const { return forward_decl != nullptr && initializer == nullptr; }
+    // The slot has its final value: a closure can capture a copy
+    bool hasFinalValue() const {
+        return !(var_flags & (VF_ASSIGNABLE | VF_VALUE_PENDING)) && !isUndefinedForwardDeclaration();
+    }
 };
 
 struct SQFuncState
@@ -40,7 +51,7 @@ struct SQFuncState
     void RestoreOpt(){_optimization=true;}
     void AddDefaultParam(SQInteger trg) { _defaultparams.push_back(trg); }
     SQInteger GetDefaultParamCount() { return _defaultparams.size(); }
-    SQInteger GetCurrentPos(){return _instructions.size()-1;}
+    SQInteger GetCurrentPos(){return (SQInteger)_instructions.size()-1;}
     SQInteger GetNumericConstant(const SQInteger cons);
     SQInteger GetNumericConstant(const SQFloat cons);
     SQInteger PushLocalVariable(const SQObject &name, const SQCompiletimeVarInfo &ct_var_info);
@@ -48,6 +59,8 @@ struct SQFuncState
     SQInteger GetLocalVariable(const SQObject &name, SQCompiletimeVarInfo &ct_var_info);
     void MarkLocalAsOuter(SQInteger pos);
     SQInteger GetOuterVariable(const SQObject &name, SQCompiletimeVarInfo &ct_var_info);
+    // As GetOuterVariable, but captures nothing
+    bool FindOuterVariable(const SQObject &name, SQCompiletimeVarInfo &ct_var_info);
     SQInteger GetStackSize();
     void AddLineInfos(SQInteger line, bool is_dbg_step_point, bool force);
     SQFunctionProto *BuildProto();
@@ -59,7 +72,6 @@ struct SQFuncState
     void DiscardTarget();
     bool IsLocal(SQUnsignedInteger stkpos);
     SQObjectPtr CreateString(const char *s,SQInteger len = -1);
-    void CheckForPurity();
     SQUnsignedInteger lang_features;
     SQInteger _returnexp;
     SQLocalVarInfoVec _vlocals;
@@ -96,11 +108,11 @@ struct SQFuncState
     SQInteger _traps; //contains number of nested exception traps
     SQInteger _outers;
     SQInteger _hoistLevel;
-    SQInteger _staticmemos_count;
     bool _optimization;
     SQSharedState *_sharedstate;
     sqvector<SQFuncState*> _childstates;
     SQInteger GetConstant(const SQObjectPtr &cons, int max_const_no = 0x7FFFFFFF);//will return value <= max_const_no, or -1
+    bool IsNullConstant(SQInteger idx) const;
 private:
     SQCompilationContext &_ctx;
     SQSharedState *_ss;

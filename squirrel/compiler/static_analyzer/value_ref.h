@@ -50,7 +50,6 @@ struct ValueRef {
     : info(i), evalIndex(eid), state(), expression(nullptr), externalValue(nullptr)
   {
     assigned = false;
-    lastAssigneeScope = nullptr;
     flagsPositive = flagsNegative = 0;
     origin = nullptr;
     originEvalIndex = -1;
@@ -65,7 +64,6 @@ struct ValueRef {
   }
 
   bool assigned;
-  const VarScope *lastAssigneeScope;
 
   unsigned flagsPositive, flagsNegative;
 
@@ -83,7 +81,10 @@ struct ValueRef {
 
   void intersectValue(const ValueRef *other);
 
-  void merge(const ValueRef *other);
+  // joinFlags=false skips the flagsPositive/flagsNegative join: used for loop
+  // back-edge merges (continue), where per-iteration facts must not leak into
+  // the current iteration's fall-through path.
+  void merge(const ValueRef *other, bool joinFlags = true);
 };
 
 }

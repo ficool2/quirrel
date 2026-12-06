@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <squirrel.h>
 #include <limits.h>
+#include <cctype>
 
 #include "checker_visitor.h"
 #include "node_complexity_counter.h"
@@ -220,14 +221,8 @@ static bool startsWithLowercaseAscii(const char *name) {
   return name && 'a' <= name[0] && name[0] <= 'z';
 }
 
-static const Expr *deparenStaticInline(const Expr *e) {
-  while (e && (e->op() == TO_PAREN || e->op() == TO_STATIC_MEMO || e->op() == TO_INLINE_CONST))
-    e = static_cast<const UnExpr *>(e)->argument();
-  return e;
-}
-
 static const LiteralExpr *findDirectStringLiteral(const Expr *e) {
-  e = deparenStaticInline(e);
+  e = deparenInlineConst(e);
   if (!e || e->op() != TO_LITERAL)
     return nullptr;
 
@@ -350,7 +345,6 @@ void CheckerVisitor::checkIdUsed(const Id *id, const Node *p, ValueRef *v) {
       bool used = v->info->usedAfterAssign || existsInTree(id, rhs);
       v->info->used |= used;
       v->assigned = true;
-      v->lastAssigneeScope = currentScope;
       v->info->usedAfterAssign = false;
       if (simpleAsgn)
         return;
@@ -397,6 +391,8 @@ void CheckerVisitor::checkAccessFromStatic(const GetFieldExpr *acc) {
   const char *memberName = acc->fieldName();
 
   for (const auto &m : members) {
+    if (!m.hasKey())
+      continue;
     if (m.key->op() == TO_LITERAL && m.key->asLiteral()->kind() == LK_STRING) {
       const char *klassMemberName = m.key->asLiteral()->s();
       if (strcmp(memberName, klassMemberName) == 0) {
@@ -408,14 +404,6 @@ void CheckerVisitor::checkAccessFromStatic(const GetFieldExpr *acc) {
   }
 
   report(acc, DiagnosticsId::DI_USED_FROM_STATIC, memberName, "static member");
-}
-
-bool CheckerVisitor::hasDynamicContent(const SQObject &container) {
-  if (!sq_istable(container))
-    return false;
-  SQObjectPtr key(_ctx.getVm(), "__dynamic_content__");
-  SQObjectPtr val;
-  return _table(container)->Get(key, val);
 }
 
 void CheckerVisitor::checkExternalField(const GetFieldExpr *acc) {
@@ -433,7 +421,7 @@ void CheckerVisitor::checkExternalField(const GetFieldExpr *acc) {
   SQObjectPtr key(_ctx.getVm(), acc->fieldName());
   SQObject rawVal;
   if (!SQ_SUCCEEDED(sq_obj_get(_ctx.getVm(), &container, &key, &rawVal, false))) {
-    if (!acc->isNullable() && !hasDynamicContent(container)) {
+    if (!acc->isNullable()) {
       report(acc, DI_MISSING_FIELD, acc->fieldName(), GetTypeName(container));
       char buf[128];
       snprintf(buf, sizeof(buf), "source of %s", GetTypeName(container));
@@ -458,7 +446,7 @@ static bool cannotBeNull(const Expr *e) {
   case TO_USHR: case TO_SHL: case TO_SHR:
   case TO_ADD: case TO_SUB:  case TO_MUL: case TO_DIV: /*case TO_MOD:*/
   case TO_TYPEOF: case TO_RESUME:
-  case TO_BASE: case TO_ROOT_TABLE_ACCESS:
+  case TO_ROOT_TABLE_ACCESS:
   case TO_ARRAY: case TO_TABLE: case TO_CLASS: case TO_FUNCTION:
     return true;
   case TO_LITERAL:
@@ -468,7 +456,177 @@ static bool cannotBeNull(const Expr *e) {
   }
 }
 
-void CheckerVisitor::reportIfCannotBeNull(const Expr *checkee, const Expr *n, const char *loc) {
+static bool isMutableDefaultValue(const Expr *e) {
+  e = deparen(e);
+  if (!e)
+    return false;
+
+  switch (e->op()) {
+    case TO_ARRAY:  // []
+    case TO_TABLE:  // {}
+    case TO_CLASS:  // class { ... }
+    case TO_CALL:   // Point3(1,2,3), array(0)
+    case TO_CLONE:
+      return true;
+    case TO_TERNARY: {
+      const TerExpr *t = static_cast<const TerExpr *>(e);
+      return isMutableDefaultValue(t->b()) || isMutableDefaultValue(t->c());
+    }
+    case TO_NULLC:
+      return isMutableDefaultValue(static_cast<const BinExpr *>(e)->rhs());
+    default:
+      return false;
+  }
+}
+
+static const Expr *asEmptyContainerLiteral(const Expr *e) {
+  if (!e)
+    return nullptr;
+
+  if (e->op() == TO_ARRAY && static_cast<const ArrayExpr *>(e)->initializers().empty())
+    return e;
+
+  if (e->op() == TO_TABLE && static_cast<const TableExpr *>(e)->members().empty())
+    return e;
+
+  return nullptr;
+}
+
+class ContainerFillOrTestFinder : public Visitor {
+  NodeEqualChecker eq;
+  const Expr *container;
+  bool found;
+
+  bool isContainer(const Expr *e) const {
+    e = deparen(e);
+    return e && eq.check(container, e);
+  }
+
+  bool isContainerAccess(const Expr *e) const {
+    e = deparen(e);
+    return e && e->isAccessExpr() && isContainer(e->asAccessExpr()->receiver());
+  }
+
+public:
+  ContainerFillOrTestFinder() : container(nullptr), found(false) {}
+
+  void visitNode(Node *n) {
+    if (!found)
+      Visitor::visitNode(n);
+  }
+
+  void visitAccessExpr(AccessExpr *a) {
+    if (a->isNullable() && isContainer(a->receiver())) {
+      found = true;
+      return;
+    }
+
+    Visitor::visitAccessExpr(a);
+  }
+
+  void visitDestructuringDecl(DestructuringDecl *d) {
+    if (isContainer(d->initExpression())) {
+      for (auto decl : d->declarations()) {
+        if (decl->initializer()) {
+          found = true;
+          return;
+        }
+      }
+    }
+
+    Visitor::visitDestructuringDecl(d);
+  }
+
+  void visitCallExpr(CallExpr *c) {
+    if (isContainerAccess(c->callee())) {
+      found = true;
+      return;
+    }
+
+    for (auto arg : c->arguments()) {
+      if (isContainer(arg)) {
+        found = true;
+        return;
+      }
+    }
+
+    Visitor::visitCallExpr(c);
+  }
+
+  void visitBinExpr(BinExpr *b) {
+    TreeOp op = b->op();
+
+    if (op == TO_NEWSLOT || op == TO_ASSIGN || (TO_PLUSEQ <= op && op <= TO_MODEQ)) {
+      if (isContainerAccess(b->lhs())) {
+        found = true;
+        return;
+      }
+    }
+
+    if (op == TO_IN && isContainer(b->rhs())) {
+      found = true;
+      return;
+    }
+
+    Visitor::visitBinExpr(b);
+  }
+
+  void visitUnExpr(UnExpr *u) {
+    if (u->op() == TO_DELETE && isContainerAccess(u->argument())) {
+      found = true;
+      return;
+    }
+
+    Visitor::visitUnExpr(u);
+  }
+
+  void visitIncExpr(IncExpr *i) {
+    if (isContainerAccess(i->argument())) {
+      found = true;
+      return;
+    }
+
+    Visitor::visitIncExpr(i);
+  }
+
+  bool check(const Expr *cont, Node *tree) {
+    container = cont;
+    found = false;
+    tree->visit(this);
+    return found;
+  }
+};
+
+const ParamDecl *CheckerVisitor::findMutatedSharedDefaultParam(const Expr *receiver) {
+  receiver = deparen(receiver);
+  if (!receiver || receiver->op() != TO_ID)
+    return nullptr;
+
+  const char *name = receiver->asId()->name();
+  ValueRef *v = findValueInScopes(name);
+  if (!v || !v->info || v->info->kind != SK_PARAM)
+    return nullptr;
+
+  const ParamDecl *param = v->info->declarator.p;
+  if (!param || !isMutableDefaultValue(param->defaultValue()))
+    return nullptr;
+
+  if (v->state != VRS_UNKNOWN || v->assigned)
+    return nullptr;
+
+  return param;
+}
+
+void CheckerVisitor::reportMutatingSharedDefault(const Expr *receiver, const Node *mod) {
+  if (isEffectsGatheringPass)
+    return;
+
+  const ParamDecl *param = findMutatedSharedDefaultParam(receiver);
+  if (param)
+    report(mod, DiagnosticsId::DI_MUTATING_SHARED_DEFAULT, param->name());
+}
+
+bool CheckerVisitor::reportIfCannotBeNull(const Expr *checkee, const Expr *n, const char *loc) {
   assert(n);
 
   if (checkee->op() == TO_NULLC) {
@@ -482,12 +640,15 @@ void CheckerVisitor::reportIfCannotBeNull(const Expr *checkee, const Expr *n, co
 
     if (cannotBeNull(ifTrue) && cannotBeNull(ifFalse)) {
       report(n, DiagnosticsId::DI_EXPR_NOT_NULL, loc);
+      return true;
     }
-    return;
+    return false;
   }
 
-  if (cannotBeNull(checkee))
+  const bool isNotNull = cannotBeNull(checkee);
+  if (isNotNull)
     report(n, DiagnosticsId::DI_EXPR_NOT_NULL, loc);
+  return isNotNull;
 }
 
 void CheckerVisitor::reportModifyIfContainer(const Expr *e, const Expr *mod) {
@@ -574,20 +735,20 @@ void CheckerVisitor::checkForgotSubst(const LiteralExpr *l) {
   bool ok = false;
 
   if (candidate) {
-    const Expr *callee = deparenStatic(candidate->callee());
+    const Expr *callee = deparen(candidate->callee());
     const auto &arguments = candidate->arguments();
     if (callee->op() == TO_GETFIELD) { // -V522
       const GetFieldExpr *f = callee->asGetField();
       const char *funcName = f->fieldName();
-      if (deparenStatic(f->receiver()) == l) {
+      if (deparen(f->receiver()) == l) {
         ok = strcmp(funcName, "subst") == 0;
       } else if (strcmp(funcName, "split") == 0) {
-        ok = arguments.size() >= 1 && deparenStatic(arguments[0]) == l;;
+        ok = arguments.size() >= 1 && deparen(arguments[0]) == l;;
       }
     }
     else if (callee->op() == TO_ID) { // -V522
       if (strcmp("loc", callee->asId()->name()) == 0) {
-        ok = arguments.size() >= 2 && deparenStatic(arguments[1]) == l;
+        ok = arguments.size() >= 2 && deparen(arguments[1]) == l;
       }
     }
   }
@@ -611,6 +772,17 @@ void CheckerVisitor::checkContainerModification(const UnExpr *u) {
   const Expr *receiver = arg->asAccessExpr()->receiver();
 
   reportModifyIfContainer(receiver, u);
+}
+
+void CheckerVisitor::checkMutatingSharedDefault(const UnExpr *u) {
+  if (u->op() != TO_DELETE)
+    return;
+
+  const Expr *arg = deparen(u->argument());
+  if (!arg || !arg->isAccessExpr())
+    return;
+
+  reportMutatingSharedDefault(arg->asAccessExpr()->receiver(), u);
 }
 
 void CheckerVisitor::checkAndOrPriority(const BinExpr *expr) {
@@ -709,6 +881,25 @@ void CheckerVisitor::checkParamAssignInLambda(const BinExpr *expr) {
     return;
 
   report(expr, DiagnosticsId::DI_PARAM_ASSIGNMENT_IN_LAMBDA, name);
+}
+
+void CheckerVisitor::checkMutatingSharedDefault(const BinExpr *expr) {
+  if (expr->op() != TO_NEWSLOT && !isAssignOp(expr->op()))
+    return;
+
+  const Expr *lhs = deparen(expr->lhs());
+  if (!lhs || !lhs->isAccessExpr())
+    return;
+
+  reportMutatingSharedDefault(lhs->asAccessExpr()->receiver(), expr);
+}
+
+void CheckerVisitor::checkMutatingSharedDefault(const IncExpr *expr) {
+  const Expr *arg = deparen(expr->argument());
+  if (!arg || !arg->isAccessExpr())
+    return;
+
+  reportMutatingSharedDefault(arg->asAccessExpr()->receiver(), expr);
 }
 
 void CheckerVisitor::checkSameOperands(const BinExpr *expr) {
@@ -852,6 +1043,93 @@ void CheckerVisitor::checkAlwaysTrueOrFalse(const BinExpr *bin) {
     return;
 
   TreeOp op = bin->op();
+  if (op == TO_EQ || op == TO_NE) {
+    auto getLiteralKind = [&](const Expr *expr, LiteralKind &kind) {
+      expr = deparenInlineConst(maybeEval(expr));
+      if (!expr || expr->op() != TO_LITERAL)
+        return false;
+      kind = expr->asLiteral()->kind();
+      return true;
+    };
+
+    auto getKnownExpressionKind = [&](const Expr *expr, LiteralKind &kind) {
+      expr = deparenInlineConst(maybeEval(expr));
+      if (!expr)
+        return false;
+
+      if (expr->op() == TO_NOT) {
+        kind = LK_BOOL;
+        return true;
+      }
+
+      if (isTypeFunctionResult(expr) || isTypeofResult(expr)) {
+        kind = LK_STRING;
+        return true;
+      }
+
+      return false;
+    };
+
+    auto getKnownTruthValue = [&](auto &&self, const Expr *expr, bool &value) -> bool {
+      expr = deparenInlineConst(maybeEval(expr));
+      if (!expr)
+        return false;
+
+      if (expr->op() == TO_LITERAL) {
+        const LiteralExpr *literal = expr->asLiteral();
+        switch (literal->kind()) {
+          case LK_NULL:   value = false; break;
+          case LK_BOOL:   value = literal->b(); break;
+          case LK_INT:    value = literal->i() != 0; break;
+          case LK_FLOAT:  value = literal->f() != 0.0; break;
+          case LK_STRING: value = true; break;
+          default: return false;
+        }
+        return true;
+      }
+
+      if (expr->op() == TO_ARRAY || expr->op() == TO_TABLE || expr->op() == TO_CLASS ||
+          expr->op() == TO_FUNCTION || isTypeFunctionResult(expr) || isTypeofResult(expr)) {
+        value = true;
+        return true;
+      }
+
+      if (expr->op() == TO_NOT) {
+        bool argumentValue = false;
+        if (self(self, static_cast<const UnExpr *>(expr)->argument(), argumentValue)) {
+          value = !argumentValue;
+          return true;
+        }
+      }
+
+      return false;
+    };
+
+    LiteralKind lhsKind, rhsKind;
+    const bool lhsIsKnownExpression = getKnownExpressionKind(bin->lhs(), lhsKind);
+    const bool rhsIsKnownExpression = getKnownExpressionKind(bin->rhs(), rhsKind);
+    const bool lhsIsLiteral = getLiteralKind(bin->lhs(), lhsKind);
+    const bool rhsIsLiteral = getLiteralKind(bin->rhs(), rhsKind);
+    if (!((lhsIsKnownExpression && rhsIsLiteral) || (rhsIsKnownExpression && lhsIsLiteral)))
+      return;
+
+    if (lhsKind == LK_BOOL && rhsKind == LK_BOOL) {
+      bool lhsValue = false, rhsValue = false;
+      if (getKnownTruthValue(getKnownTruthValue, bin->lhs(), lhsValue) &&
+          getKnownTruthValue(getKnownTruthValue, bin->rhs(), rhsValue)) {
+        const bool comparisonValue = op == TO_EQ ? lhsValue == rhsValue : lhsValue != rhsValue;
+        report(bin, DiagnosticsId::DI_ALWAYS_T_OR_F, comparisonValue ? "true" : "false");
+        return;
+      }
+    }
+
+    if (lhsKind != rhsKind && !(lhsKind == LK_INT && rhsKind == LK_FLOAT) &&
+        !(lhsKind == LK_FLOAT && rhsKind == LK_INT)) {
+      report(bin, DiagnosticsId::DI_ALWAYS_T_OR_F, op == TO_EQ ? "false" : "true");
+    }
+    return;
+  }
+
   if (op != TO_ANDAND && op != TO_OROR)
     return;
 
@@ -948,6 +1226,49 @@ void CheckerVisitor::checkAlwaysTrueOrFalse(const BinExpr *bin) {
 
   if (findContradictingComparisons(findContradictingComparisons, lhs, rhs))
     return;
+
+  auto evaluateKnownEquality = [&](const BinExpr *comparison, bool &value) {
+    const Expr *left = deparenInlineConst(maybeEval(comparison->lhs()));
+    const Expr *right = deparenInlineConst(maybeEval(comparison->rhs()));
+    if (!left || !right || left->op() != TO_LITERAL || right->op() != TO_LITERAL)
+      return false;
+
+    const LiteralExpr *leftLiteral = left->asLiteral();
+    const LiteralExpr *rightLiteral = right->asLiteral();
+    const LiteralKind leftKind = leftLiteral->kind();
+    const LiteralKind rightKind = rightLiteral->kind();
+    bool equal = false;
+
+    if (leftKind == rightKind) {
+      switch (leftKind) {
+        case LK_NULL:   equal = true; break;
+        case LK_BOOL:   equal = leftLiteral->b() == rightLiteral->b(); break;
+        case LK_INT:    equal = leftLiteral->i() == rightLiteral->i(); break;
+        case LK_FLOAT:  equal = leftLiteral->f() == rightLiteral->f(); break;
+        case LK_STRING: equal = strcmp(leftLiteral->s(), rightLiteral->s()) == 0; break;
+        default: return false;
+      }
+    }
+    else if (leftKind == LK_INT && rightKind == LK_FLOAT) {
+      equal = leftLiteral->i() == rightLiteral->f();
+    }
+    else if (leftKind == LK_FLOAT && rightKind == LK_INT) {
+      equal = leftLiteral->f() == rightLiteral->i();
+    }
+
+    value = comparison->op() == TO_EQ ? equal : !equal;
+    return true;
+  };
+
+  if (isEqualityComparison(lhs) && isEqualityComparison(rhs)) {
+    bool lhsValue = false, rhsValue = false;
+    if (evaluateKnownEquality(lhs->asBinExpr(), lhsValue) &&
+        evaluateKnownEquality(rhs->asBinExpr(), rhsValue)) {
+      const bool result = op == TO_ANDAND ? lhsValue && rhsValue : lhsValue || rhsValue;
+      report(bin, DiagnosticsId::DI_ALWAYS_T_OR_F, result ? "true" : "false");
+      return;
+    }
+  }
 
   if ((lhs->op() == TO_NOT || rhs->op() == TO_NOT) && (lhs->op() != rhs->op())) {
     const char *v = op == TO_OROR ? "true" : "false";
@@ -1092,8 +1413,8 @@ void CheckerVisitor::checkRelativeCompareWithBool(const BinExpr *expr) {
   const Expr *l = expr->lhs();
   const Expr *r = expr->rhs();
 
-  const Expr *dl = deparenStatic(l);
-  const Expr *dr = deparenStatic(r);
+  const Expr *dl = deparen(l);
+  const Expr *dr = deparen(r);
 
   const Expr *el = maybeEval(dl);
   const Expr *er = maybeEval(dr);
@@ -1267,6 +1588,15 @@ void CheckerVisitor::checkExtendToAppend(const CallExpr *expr) {
   }
 }
 
+static bool isPlainDottedName(const Expr *e) {
+  while (e->op() == TO_GETFIELD) {
+    if (e->asGetField()->isNullable())
+      return false;
+    e = e->asGetField()->receiver();
+  }
+  return e->op() == TO_ID;
+}
+
 void CheckerVisitor::checkMergeEmptyTable(const CallExpr *expr) {
   if (isEffectsGatheringPass)
     return;
@@ -1279,7 +1609,19 @@ void CheckerVisitor::checkMergeEmptyTable(const CallExpr *expr) {
       Expr *arg0 = args[0];
       if (arg0->op() == TO_TABLE && arg0->asTableExpr()->members().size() == 0) {
         if (strcmp(callee->asGetField()->fieldName(), "__merge") == 0) {
-          report(expr, DiagnosticsId::DI_MERGE_EMPTY_TABLE);
+          const Expr *receiver = callee->asGetField()->receiver();
+          if (callee->asGetField()->isNullable() || expr->isNullable() || !isPlainDottedName(receiver))
+            return;
+
+          const Expr *resolved = maybeEval(receiver);
+          const bool receiverBuildsAClass = resolved && resolved->op() == TO_CLASS;
+          if (receiverBuildsAClass)
+            return;
+
+          char buffer[128] = { 0 };
+          const char *spreadSource = computeNameRef(receiver, buffer, sizeof buffer);
+          if (spreadSource)
+            report(expr, DiagnosticsId::DI_MERGE_EMPTY_TABLE, spreadSource);
         }
       }
     }
@@ -1324,7 +1666,7 @@ void CheckerVisitor::checkBoolToStrangePosition(const BinExpr *bin) {
 
 bool CheckerVisitor::isTypeFunctionResult(const Expr *e) {
   e = maybeEval(e);
-  e = deparenStaticInline(e);
+  e = deparenInlineConst(e);
   if (!e || e->op() != TO_CALL)
     return false;
 
@@ -1333,7 +1675,7 @@ bool CheckerVisitor::isTypeFunctionResult(const Expr *e) {
     return false;
 
   const Expr *callee = maybeEval(call->callee());
-  callee = deparenStaticInline(callee);
+  callee = deparenInlineConst(callee);
   if (!callee || callee->op() != TO_ID || strcmp(callee->asId()->name(), "type") != 0)
     return false;
 
@@ -1343,13 +1685,13 @@ bool CheckerVisitor::isTypeFunctionResult(const Expr *e) {
 
 bool CheckerVisitor::isTypeofResult(const Expr *e) {
   e = maybeEval(e);
-  e = deparenStaticInline(e);
+  e = deparenInlineConst(e);
   return e && e->op() == TO_TYPEOF;
 }
 
 const LiteralExpr *CheckerVisitor::findStringLiteral(const Expr *e) {
   e = maybeEval(e);
-  e = deparenStaticInline(e);
+  e = deparenInlineConst(e);
   if (!e || e->op() != TO_LITERAL)
     return nullptr;
 
@@ -1370,7 +1712,7 @@ void CheckerVisitor::checkRuntimeTypeLiteral(const LiteralExpr *lit) {
 
 void CheckerVisitor::checkRuntimeTypeLiteralContainer(const Expr *e) {
   e = maybeEval(e);
-  e = deparenStaticInline(e);
+  e = deparenInlineConst(e);
   if (!e)
     return;
 
@@ -1393,7 +1735,7 @@ void CheckerVisitor::checkRuntimeTypeLiteralContainer(const Expr *e) {
     if (!call->arguments().empty())
       return;
 
-    const Expr *callee = deparenStaticInline(call->callee());
+    const Expr *callee = deparenInlineConst(call->callee());
     if (!callee || callee->op() != TO_GETFIELD)
       return;
 
@@ -1417,7 +1759,7 @@ void CheckerVisitor::checkRuntimeTypeofLiteral(const LiteralExpr *lit) {
 }
 
 void CheckerVisitor::checkRuntimeTypeofLiteralContainer(const Expr *e) {
-  e = deparenStaticInline(e);
+  e = deparenInlineConst(e);
   if (!e)
     return;
 
@@ -1440,7 +1782,7 @@ void CheckerVisitor::checkRuntimeTypeofLiteralContainer(const Expr *e) {
     if (!call->arguments().empty())
       return;
 
-    const Expr *callee = deparenStaticInline(call->callee());
+    const Expr *callee = deparenInlineConst(call->callee());
     if (!callee || callee->op() != TO_GETFIELD)
       return;
 
@@ -1552,6 +1894,25 @@ void CheckerVisitor::checkKeyNameMismatch(const Expr *key, const Expr *e) {
   }
 }
 
+void CheckerVisitor::checkBindingNameMismatch(const VarDecl *decl) {
+  if (isEffectsGatheringPass)
+    return;
+
+  if (decl->isDestructured())
+    return;
+
+  const Expr *init = deparen(decl->initializer());
+  if (!init || init->op() != TO_FUNCTION)
+    return;
+
+  const FunctionExpr *func = init->asFunctionExpr();
+  if (func->name()[0] == '(')
+    return;
+
+  if (strcmp(decl->name(), func->name()) != 0)
+    report(func, DiagnosticsId::DI_BINDING_NAME_MISMATCH, decl->name(), func->name());
+}
+
 void CheckerVisitor::checkNewSlotNameMatch(const BinExpr *bin) {
   if (isEffectsGatheringPass)
     return;
@@ -1615,7 +1976,7 @@ void CheckerVisitor::checkUselessNullC(const BinExpr *bin) {
 }
 
 void CheckerVisitor::checkCannotBeNull(const BinExpr *bin) {
-  if (isEffectsGatheringPass)
+  if (isEffectsGatheringPass && loopConditionCheckPass != LCCP_INITIAL)
     return;
 
   const char *loc = nullptr;
@@ -1642,7 +2003,16 @@ void CheckerVisitor::checkCannotBeNull(const BinExpr *bin) {
     }
   }
 
-  if (checkee)
+  if (!checkee)
+    return;
+
+  if (loopConditionCheckPass == LCCP_INITIAL) {
+    if (reportIfCannotBeNull(checkee, reportee, loc))
+      loopCannotBeNullChecks->push_back({ reportee, loc });
+    return;
+  }
+
+  if (loopConditionCheckPass != LCCP_FINAL)
     reportIfCannotBeNull(checkee, reportee, loc);
 }
 
@@ -1786,7 +2156,8 @@ void CheckerVisitor::checkAlreadyRequired(const CallExpr *call) {
 // from the analyzer) and attach the result as an ExternalValue on the CallExpr.
 // Skipped when the user disabled it locally with `// -skip-require`.
 void CheckerVisitor::resolveRequire(const CallExpr *call, const char *moduleName) {
-  if (_ctx.isRequireDisabled(call->lineStart(), call->columnStart()))
+  if (sq_checkcompilationoption(_ctx.getVm(), CompilationOptions::CO_STATIC_ANALYSIS_SKIP_REQUIRE_RESOLUTION) ||
+      _ctx.isRequireDisabled(call->lineStart(), call->columnStart()))
     return;
 
   auto fv = findValueInScopes("require_optional");
@@ -1977,7 +2348,7 @@ void CheckerVisitor::checkFormatArguments(const CallExpr *call) {
   const auto &arguments = call->arguments();
 
   for (int32_t i = 0; i < arguments.size(); ++i) {
-    const Expr *arg = deparenStatic(arguments[i]);
+    const Expr *arg = deparen(arguments[i]);
     if (arg->op() == TO_LITERAL && arg->asLiteral()->kind() == LK_STRING) { // -V522
       int32_t formatsCount = 0;
       for (const char *s = arg->asLiteral()->s(); *s; ++s) {
@@ -2004,6 +2375,71 @@ void CheckerVisitor::checkFormatArguments(const CallExpr *call) {
       return;
     }
   }
+}
+
+void CheckerVisitor::checkSubstArguments(const CallExpr *call) {
+  if (isEffectsGatheringPass)
+    return;
+
+  const Expr *callee = deparen(call->callee());
+  if (callee->op() != TO_GETFIELD) // -V522
+    return;
+
+  const GetFieldExpr *f = callee->asGetField();
+  if (strcmp(f->fieldName(), "subst") != 0)
+    return;
+
+  const Expr *recv = deparen(f->receiver());
+  if (recv->op() != TO_LITERAL) // -V522
+    return;
+
+  const LiteralExpr *lit = recv->asLiteral();
+  if (lit->kind() != LK_STRING)
+    return;
+
+  const int32_t argCount = (int32_t)call->arguments().size();
+  const char *s = lit->s();
+  const int len = (int)strlen(s);
+
+  const int MAX_TRACKED = 30; // keeps the (1u << (maxIndex+1)) mask in range; real templates never reach this
+  uint32_t seenMask = 0;
+  int maxIndex = -1;
+  for (int i = 0; i < len - 2; i++) {
+    if (s[i] != '{')
+      continue;
+    int depth = 0;
+    for (int j = i + 1; j < len; j++) {
+      if (s[j] == '{') {
+        depth++;
+      }
+      else if (s[j] == '}') {
+        if (--depth < 0) {
+          if (i + 1 != j) { // skip empty {}
+            int index = 0;
+            bool numeric = true;
+            for (int k = i + 1; k < j; k++) {
+              if (s[k] < '0' || s[k] > '9') { numeric = false; break; }
+              index = index * 10 + (s[k] - '0');
+              if (index >= MAX_TRACKED) { numeric = false; break; }
+            }
+            if (numeric) {
+              seenMask |= (1u << index);
+              if (index > maxIndex)
+                maxIndex = index;
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  if (maxIndex < 0)
+    return;
+
+  const uint32_t fullMask = (1u << (maxIndex + 1)) - 1;
+  if (seenMask == fullMask && maxIndex >= argCount)
+    report(recv, DiagnosticsId::DI_SUBST_ARGUMENT_INDEX, maxIndex, argCount);
 }
 
 int32_t CheckerVisitor::normalizeParamNameLength(const char *name) {
@@ -2043,13 +2479,16 @@ void CheckerVisitor::checkArguments(const CallExpr *callExpr) {
   if (isEffectsGatheringPass)
     return;
 
+  if (checkConditionalCalleeArity(callExpr))
+    return;
+
   bool dummy;
   const FunctionInfo *info = findFunctionInfo(callExpr->callee(), dummy);
   const ExternalValue *ev = nullptr;
   const SQFunctionProto *proto = nullptr;
   const SQNativeClosure *nclosure = nullptr;
 
-  const char *funcName;
+  const char *funcName = nullptr;
   int numParams;
   int dpParameters;
   bool isVararg;
@@ -2074,7 +2513,6 @@ void CheckerVisitor::checkArguments(const CallExpr *callExpr) {
     const SQObject& v = ev->value;
     if (sq_isclosure(v)) {
       proto = _closure(v)->_function;
-      funcName = sq_isstring(proto->_name) ? _stringval(proto->_name) : "unknown";
       numParams = proto->_nparameters - 1; // not counting 'this'
       isVararg = proto->_varparams;
       dpParameters = proto->_ndefaultparams;
@@ -2105,13 +2543,18 @@ void CheckerVisitor::checkArguments(const CallExpr *callExpr) {
   const auto &args = callExpr->arguments();
 
   if (!(effectiveParamSizeLB <= args.size() && args.size() <= maxParamSize)) {
+    if (proto)
+      funcName = _stringval(proto->GetName());
     report(callExpr, DiagnosticsId::DI_PARAM_COUNT_MISMATCH, funcName,
       effectiveParamSizeLB, maxParamSize, args.size());
     if (ev)
       report(ev->line, ev->column, ev->width, DI_SEE_OTHER, "the function");
     else
-      report(maybeEval(callExpr->callee()), DI_SEE_OTHER, "the function");
+      report(info ? info->declaration : maybeEval(callExpr->callee()), DI_SEE_OTHER, "the function");
   }
+
+  if (info)
+    checkDestructuredArguments(callExpr, info->declaration);
 
   for (int i = 0; i < numParams; ++i) {
     const char *paramName;
@@ -2155,6 +2598,67 @@ void CheckerVisitor::checkArguments(const CallExpr *callExpr) {
   }
 }
 
+
+bool CheckerVisitor::checkConditionalCalleeArity(const CallExpr *callExpr) {
+  const Expr *callee = maybeEval(callExpr->callee());
+  if (!callee || callee->op() != TO_TERNARY)
+    return false;
+
+  const TerExpr *ter = static_cast<const TerExpr *>(callee);
+
+  // Only function literals are validated; a non-literal arm (e.g. an imported
+  // function) is left unchecked, matching the conservative v1 scope.
+  const FunctionExpr *candidates[2] = { nullptr, nullptr };
+  int nc = 0;
+  for (const Expr *arm : { ter->b(), ter->c() }) {
+    const Expr *e = maybeEval(arm);
+    if (e && e->op() == TO_FUNCTION)
+      candidates[nc++] = e->asFunctionExpr();
+  }
+
+  if (nc == 0)
+    return false;
+
+  char nameBuf[128] = { 0 };
+  const char *bindName = computeNameRef(callExpr->callee(), nameBuf, sizeof nameBuf);
+  if (!bindName)
+    bindName = "callee";
+
+  const int argCount = (int)callExpr->arguments().size();
+
+  for (int i = 0; i < nc; ++i) {
+    const FunctionExpr *func = candidates[i];
+
+    int numParams = func->parameters().size();
+    if (numParams < 0) numParams = 0;
+    const bool isVararg = func->isVararg();
+
+    int dpParameters = 0;
+    for (auto &p : func->parameters())
+      if (p->hasDefaultValue())
+        ++dpParameters;
+
+    const int upper = std::max<int>(isVararg ? numParams - 1 : numParams, 0);
+    const int lower = upper - dpParameters;
+    const int maxSize = isVararg ? INT_MAX : upper;
+
+    if (lower <= argCount && argCount <= maxSize)
+      continue;
+
+    char rangeBuf[32];
+    if (isVararg)
+      snprintf(rangeBuf, sizeof rangeBuf, "%d or more", lower);
+    else if (lower == upper)
+      snprintf(rangeBuf, sizeof rangeBuf, "%d", lower);
+    else
+      snprintf(rangeBuf, sizeof rangeBuf, "%d..%d", lower, upper);
+
+    report(callExpr, DiagnosticsId::DI_CONDITIONAL_ARITY_MISMATCH, argCount, bindName, rangeBuf);
+  }
+
+  return true;
+}
+
 void CheckerVisitor::checkContainerModification(const CallExpr *call) {
   if (isEffectsGatheringPass)
     return;
@@ -2175,21 +2679,37 @@ void CheckerVisitor::checkContainerModification(const CallExpr *call) {
   reportModifyIfContainer(callee->asAccessExpr()->receiver(), call);
 }
 
+void CheckerVisitor::checkMutatingSharedDefault(const CallExpr *call) {
+  const char *name = extractFunctionName(call);
+
+  if (!name)
+    return;
+
+  if (!nameLooksLikeModifiesObject(name))
+    return;
+
+  const Expr *callee = deparen(call->callee());
+  if (!callee || !callee->isAccessExpr())
+    return;
+
+  reportMutatingSharedDefault(callee->asAccessExpr()->receiver(), call);
+}
+
 // Detect ambiguous expressions that may modify either a temporary or a persistent object
 static bool hasMixedLifetime(const Expr *e) {
-  e = deparenStatic(e);
+  e = deparen(e);
 
   const Expr *expr0 = nullptr, *expr1 = nullptr;
 
   if (e->op() == TO_NULLC) { //-V522
     const BinExpr *nullc = static_cast<const BinExpr *>(e);
-    expr0 = deparenStatic(nullc->lhs()); //-V522
-    expr1 = deparenStatic(nullc->rhs()); //-V522
+    expr0 = deparen(nullc->lhs()); //-V522
+    expr1 = deparen(nullc->rhs()); //-V522
   }
   else if (e->op() == TO_TERNARY) { //-V522
     const TerExpr *ter = static_cast<const TerExpr *>(e);
-    expr0 = deparenStatic(ter->b()); //-V522
-    expr1 = deparenStatic(ter->c()); //-V522
+    expr0 = deparen(ter->b()); //-V522
+    expr1 = deparen(ter->c()); //-V522
   }
   else
     return false;
@@ -2257,7 +2777,7 @@ void CheckerVisitor::checkBooleanLambda(const CallExpr *call) {
   if (call->arguments().size() < 1)
     return;
 
-  const Expr *arg = deparenStatic(call->arguments()[0]);
+  const Expr *arg = deparen(call->arguments()[0]);
 
   if (arg->op() != TO_FUNCTION) // -V522
     return;
@@ -2353,6 +2873,62 @@ void CheckerVisitor::checkCallbackShouldNotReturn(const CallExpr *call) {
   }
 }
 
+void CheckerVisitor::checkSameArgsInCall(const CallExpr *call) {
+  if (isEffectsGatheringPass)
+    return;
+
+  // Symmetric select builtins: repeating the compared arguments is always dead
+  // code, unlike copy(a, a)-style APIs. argA/argB are the slots that must differ.
+  struct SelectFn { const char *name; int argCount, argA, argB; };
+  static const SelectFn selectFns[] = {
+    { "min",   2, 0, 1 },
+    { "max",   2, 0, 1 },
+    { "clamp", 3, 1, 2 },
+  };
+
+  const Expr *callee = maybeEval(call->callee());
+
+  const char *name = nullptr;
+  if (callee->op() == TO_ID) {
+    name = callee->asId()->name();
+  }
+  else if (callee->op() == TO_GETFIELD) {
+    // Trust a member call only when the receiver names a math module; an
+    // arbitrary obj.max(a, a) may be an unrelated user API where repeats matter.
+    const GetFieldExpr *gf = callee->asGetField();
+    const Expr *recv = gf->receiver();
+    if (recv->op() != TO_ID)
+      return;
+
+    std::string lowered(recv->asId()->name());
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(), ::tolower);
+    if (lowered.find("math") == std::string::npos)
+      return;
+
+    name = gf->fieldName();
+  }
+
+  if (!name)
+    return;
+
+  const SelectFn *fn = nullptr;
+  for (const SelectFn &s : selectFns) {
+    if (strcmp(name, s.name) == 0) {
+      fn = &s;
+      break;
+    }
+  }
+  if (!fn)
+    return;
+
+  const auto &args = call->arguments();
+  if ((int)args.size() != fn->argCount)
+    return;
+
+  if (_equalChecker.check(deparen(args[fn->argA]), deparen(args[fn->argB])))
+    report(call, DiagnosticsId::DI_SAME_ARGS_IN_CALL, name);
+}
+
 void CheckerVisitor::checkAssertCall(const CallExpr *call) {
 
   // assert(x != null) or assert(x != null, "X should not be null")
@@ -2435,6 +3011,7 @@ void CheckerVisitor::visitId(Id *id) {
 
 void CheckerVisitor::visitUnExpr(UnExpr *expr) {
   checkContainerModification(expr);
+  checkMutatingSharedDefault(expr);
 
   Visitor::visitUnExpr(expr);
 }
@@ -2467,6 +3044,7 @@ void CheckerVisitor::visitBinExpr(BinExpr *expr) {
   checkCannotBeNull(expr);
   checkCanBeSimplified(expr);
   checkRangeCheck(expr);
+  checkMutatingSharedDefault(expr);
 
   Expr *lhs = expr->lhs();
   Expr *rhs = expr->rhs();
@@ -2546,7 +3124,9 @@ void CheckerVisitor::visitTerExpr(TerExpr *expr) {
 }
 
 void CheckerVisitor::visitIncExpr(IncExpr *expr) {
-  const char *name = computeNameRef(deparenStatic(expr->argument()), nullptr, 0);
+  checkMutatingSharedDefault(expr);
+
+  const char *name = computeNameRef(deparen(expr->argument()), nullptr, 0);
   if (name) {
     ValueRef *v = findValueInScopes(name);
 
@@ -2575,12 +3155,15 @@ void CheckerVisitor::visitCallExpr(CallExpr *expr) {
   checkCallFromRoot(expr);
   checkForbiddenParentDir(expr);
   checkFormatArguments(expr);
+  checkSubstArguments(expr);
   checkContainerModification(expr);
   checkUnwantedModification(expr);
+  checkMutatingSharedDefault(expr);
   checkCannotBeNull(expr);
   checkBooleanLambda(expr);
   checkCallbackReturnValue(expr);
   checkCallbackShouldNotReturn(expr);
+  checkSameArgsInCall(expr);
 
   applyCallToScope(expr);
 
@@ -2645,6 +3228,7 @@ void CheckerVisitor::checkGlobalAccess(const GetFieldExpr *expr) {
 
 void CheckerVisitor::visitGetFieldExpr(GetFieldExpr *expr) {
   checkAccessNullable(expr);
+  checkAccessPotentiallyEmpty(expr);
   checkEnumConstUsage(expr);
   checkGlobalAccess(expr);
   checkAccessFromStatic(expr);
@@ -2658,6 +3242,7 @@ void CheckerVisitor::visitGetSlotExpr(GetSlotExpr *expr) {
   checkBoolIndex(expr);
   checkNullableIndex(expr);
   checkAccessNullable(expr);
+  checkAccessPotentiallyEmpty(expr);
 
   Visitor::visitGetSlotExpr(expr);
 }
@@ -3107,7 +3692,7 @@ void CheckerVisitor::checkVariableMismatchForLoop(ForStatement *loop) {
 
 int CheckerVisitor::getNumericExpressionDirection(const Expr *expr) {
   expr = maybeEval(expr);
-  expr = deparenStatic(expr);
+  expr = deparen(expr);
   if (!expr)
     return 0;
 
@@ -3500,11 +4085,93 @@ bool CheckerVisitor::shouldCallResultBeUtilized(const char *name, const CallExpr
   return false;
 }
 
-void CheckerVisitor::checkUnutilizedResult(const ExprStatement *s) {
-  if (isEffectsGatheringPass)
-    return;
+static const char *nodiscardKind(bool nodiscard, bool pure) {
+  return nodiscard ? "nodiscard" : pure ? "pure" : nullptr;
+}
 
-  const Expr *e = s->expression();
+static unsigned literalTypeMask(const LiteralExpr *lit) {
+  switch (lit->kind()) {
+  case LK_INT: return _RT_INTEGER;
+  case LK_FLOAT: return _RT_FLOAT;
+  case LK_BOOL: return _RT_BOOL;
+  case LK_STRING: return _RT_STRING;
+  default: return 0;
+  }
+}
+
+static bool tableLiteralLacksKey(const TableExpr *table, const char *key) {
+  for (const TableMember &m : table->members()) {
+    const LiteralExpr *k = m.isDynamicKey() ? nullptr : findDirectStringLiteral(m.key);
+    if (!k || strcmp(k->s(), key) == 0)
+      return false;
+  }
+  return true;
+}
+
+// No named slots can shadow type methods
+static const SQObjectType slotlessTypes[] = {OT_INTEGER, OT_FLOAT, OT_BOOL, OT_STRING, OT_ARRAY, OT_THREAD};
+
+SQClass *CheckerVisitor::findTypeClass(const Expr *receiver, const char *method) {
+  const Expr *e = deparenInlineConst(maybeEval(receiver));
+  if (!e)
+    return nullptr;
+
+  SQVM *vm = _ctx.getVm();
+  unsigned mask = 0;
+  if (e->op() == TO_LITERAL)
+    mask = literalTypeMask(e->asLiteral());
+  else if (e->op() == TO_ARRAY)
+    mask = _RT_ARRAY;
+  else if (e->op() == TO_TABLE) // a bound table may gain slots later
+    return !method || (e == deparenInlineConst(receiver) && tableLiteralLacksKey(e->asTableExpr(), method))
+             ? vm->GetBuiltInClassForType(OT_TABLE)
+             : nullptr;
+  else if (e->op() == TO_CALL && !e->asCallExpr()->isNullable()) {
+    const ExternalValue *ev = findExternalValue(e->asCallExpr()->callee());
+    if (ev && sq_isnativeclosure(ev->value))
+      mask = _nativeclosure(ev->value)->_result_type_mask & _RT_MASK;
+  }
+
+  for (SQObjectType t : slotlessTypes)
+    if (_RAW_TYPE(t) == mask)
+      return vm->GetBuiltInClassForType(t);
+  return nullptr;
+}
+
+bool CheckerVisitor::resolveCallee(const Expr *callee, SQObjectPtr &value) {
+  if (callee->op() == TO_GETFIELD) {
+    const GetFieldExpr *field = callee->asGetField();
+    SQClass *cls = findTypeClass(field->receiver(), field->isTypeMethod() ? nullptr : field->fieldName());
+    if (cls && cls->GetStr(field->fieldName(), strlen(field->fieldName()), value))
+      return true;
+  }
+  const ExternalValue *ev = findExternalValue(callee);
+  if (!ev)
+    return false;
+  value = ev->value;
+  return true;
+}
+
+const char *CheckerVisitor::findNodiscardKind(const CallExpr *call) {
+  bool isCtor = false;
+  if (const FunctionInfo *info = findFunctionInfo(call->callee(), isCtor))
+    return nodiscardKind(info->declaration->isNodiscard(), info->declaration->isPure());
+
+  SQObjectPtr v;
+  if (!resolveCallee(call->callee(), v))
+    return nullptr;
+
+  if (sq_isclosure(v))
+    return nodiscardKind(_closure(v)->_function->_nodiscard, _closure(v)->_function->_purefunction);
+  if (sq_isnativeclosure(v))
+    return nodiscardKind(_nativeclosure(v)->_nodiscard, _nativeclosure(v)->_purefunction);
+  return nullptr;
+}
+
+const CallExpr *CheckerVisitor::checkUnutilizedResult(const ExprStatement *s, bool &nameLike) {
+  const Expr *e = deparen(s->expression());
+  if (isEffectsGatheringPass || !e)
+    return nullptr;
 
   if (e->op() == TO_CALL) {
     const CallExpr *c = static_cast<const CallExpr *>(e);
@@ -3518,16 +4185,24 @@ void CheckerVisitor::checkUnutilizedResult(const ExprStatement *s) {
       calleeName = callee->asGetField()->fieldName();
     }
 
-    if (calleeName && shouldCallResultBeUtilized(calleeName, c)) {
-      report(e, DiagnosticsId::DI_NAME_LIKE_SHOULD_RETURN, calleeName);
+    if (const char *kind = calleeName ? findNodiscardKind(c) : nullptr) {
+      report(e, DiagnosticsId::DI_DISCARDED_NODISCARD, calleeName, kind);
+      return nullptr;
     }
+    nameLike = calleeName && shouldCallResultBeUtilized(calleeName, c);
+    if (callee->op() == TO_GETFIELD)
+      return c;
+    if (nameLike)
+      report(e, DiagnosticsId::DI_NAME_LIKE_SHOULD_RETURN, calleeName);
+    return nullptr;
   }
   else if (!isAssignExpr(e) && e->op() != TO_INC && e->op() != TO_NEWSLOT && e->op() != TO_DELETE
-           && e->op() != TO_AWAIT && e->op() != TO_YIELD) {
+           && e->op() != TO_AWAIT && e->op() != TO_YIELD && e->op() != TO_CODE_BLOCK_EXPR) {
     // TO_AWAIT / TO_YIELD: the suspension itself is the effect, even when the
     // resumed value is discarded (e.g. `await delay(0)` as a barrier).
     report(s, DiagnosticsId::DI_UNUTILIZED_EXPRESSION);
   }
+  return nullptr;
 }
 
 void CheckerVisitor::checkForgottenDo(const Block *b) {
@@ -3567,9 +4242,19 @@ void CheckerVisitor::checkUnreachableCode(const Block *block) {
 }
 
 void CheckerVisitor::visitExprStatement(ExprStatement *stmt) {
-  checkUnutilizedResult(stmt);
+  bool nameLike = false;
+  const CallExpr *fieldCall = checkUnutilizedResult(stmt, nameLike);
 
   Visitor::visitExprStatement(stmt);
+
+  // a field callee resolves only after its visit
+  if (!fieldCall)
+    return;
+  const char *name = fieldCall->callee()->asGetField()->fieldName();
+  if (const char *kind = findNodiscardKind(fieldCall))
+    report(fieldCall, DiagnosticsId::DI_DISCARDED_NODISCARD, name, kind);
+  else if (nameLike)
+    report(fieldCall, DiagnosticsId::DI_NAME_LIKE_SHOULD_RETURN, name);
 }
 
 void CheckerVisitor::visitBlock(Block *b) {
@@ -3587,15 +4272,23 @@ void CheckerVisitor::visitBlock(Block *b) {
   nodeStack.push_back({ SST_NODE, b });
 
   Statement* prevStatement = nullptr;
+  Statement* lastStatement = nullptr;
 
   for (Statement *s : b->statements()) {
     s->visit(this);
     blockScope.evalId += 1;
 
-    if (s->op() != TO_EMPTY) {
-      checkSuspiciousFormattingOfStetementSequence(prevStatement, s);
+    if (s->op() == TO_EMPTY)
+      continue;
+
+    checkSuspiciousFormattingOfStetementSequence(prevStatement, s);
+
+    // a statement put after `;` or `}` starts at an arbitrary column: report it,
+    // but never make it the indentation baseline for the lines below
+    if (!lastStatement || lastStatement->lineEnd() != s->lineStart())
       prevStatement = s;
-    }
+
+    lastStatement = s;
   }
 
   nodeStack.pop_back();
@@ -3621,12 +4314,10 @@ void CheckerVisitor::visitForStatement(ForStatement *loop) {
   VarScope loopScope(copyScope->owner, copyScope);
   currentScope = &loopScope;
 
+  nodeStack.push_back({ SST_NODE, loop });
+
   if (init) {
     init->visit(this);
-  }
-
-  if (cond) {
-    cond->visit(this);
   }
 
   bool wasGatheringEffects = isEffectsGatheringPass;
@@ -3650,6 +4341,11 @@ void CheckerVisitor::visitForStatement(ForStatement *loop) {
 
   isEffectsGatheringPass = wasGatheringEffects;
 
+  currentScope = &loopScope;
+  if (cond) {
+    cond->visit(this);
+  }
+
   if (!isEffectsGatheringPass) {
     BreakableScope bs(this, loop, &loopScope, copyScope);
     currentScope = &loopScope;
@@ -3662,6 +4358,8 @@ void CheckerVisitor::visitForStatement(ForStatement *loop) {
     if (mod)
       mod->visit(this);
   }
+
+  nodeStack.pop_back();
 
   trunkScope->merge(copyScope);
   loopScope.checkUnusedSymbols(this);
@@ -3755,27 +4453,43 @@ void CheckerVisitor::visitWhileStatement(WhileStatement *loop) {
   checkEmptyWhileBody(loop);
   checkSuspiciousFormatting(loop->body(), loop);
 
-  loop->condition()->visit(this);
-
   VarScope *trunkScope = currentScope;
   VarScope *loopScope = trunkScope->copy(arena);
   currentScope = loopScope;
+  std::vector<LoopCannotBeNullCheck> loopChecks;
+  auto *oldLoopCannotBeNullChecks = loopCannotBeNullChecks;
+  LoopConditionCheckPass oldLoopConditionCheckPass = loopConditionCheckPass;
+  loopCannotBeNullChecks = &loopChecks;
 
   bool wasGatheringEffects = isEffectsGatheringPass;
+  const bool shouldVisitLoopBody = !wasGatheringEffects;
   isEffectsGatheringPass = true;
+  loopConditionCheckPass = LCCP_INITIAL;
+  loop->condition()->visit(this);
+  loopConditionCheckPass = LCCP_NONE;
 
   {
     BreakableScope bs(this, loop, loopScope, nullptr); // null because we don't (??) interest in exit effect here
     loop->body()->visit(this);
   }
   isEffectsGatheringPass = wasGatheringEffects;
+  loopConditionCheckPass = LCCP_FINAL;
+  loop->condition()->visit(this);
+  loopConditionCheckPass = LCCP_NONE;
 
-  if (!isEffectsGatheringPass) {
+  for (const LoopCannotBeNullCheck &check : loopChecks) {
+    if (!isPotentiallyNullable(check.reportee))
+      report(check.reportee, DiagnosticsId::DI_EXPR_NOT_NULL, check.loc);
+  }
+
+  if (shouldVisitLoopBody) {
     BreakableScope bs(this, loop, loopScope, trunkScope);
     speculateIfConditionHeuristics(loop->condition(), loopScope, trunkScope);
 
     loop->body()->visit(this);
   }
+  loopCannotBeNullChecks = oldLoopCannotBeNullChecks;
+  loopConditionCheckPass = oldLoopConditionCheckPass;
 
   trunkScope->merge(loopScope);
   loopScope->~VarScope();
@@ -3833,13 +4547,16 @@ void CheckerVisitor::visitContinueStatement(ContinueStatement *continueStmt) {
 
   assert(bs->loopScope);
 
-  bs->loopScope->mergeUnbalanced(trunkScope);
+  // Back-edge merge: skip the null-state flag join so that facts speculated
+  // on the continue path (e.g. `if (x == null) continue`) do not leak into
+  // the current iteration's fall-through analysis through the loop scope.
+  bs->loopScope->mergeUnbalanced(trunkScope, false);
 }
 
 
 bool CheckerVisitor::detectTypeOfPattern(const Expr *expr, const Expr *&res_checkee, const LiteralExpr *&res_lit) {
   // Either of 'typeof checkee ==/!= "lit"' or 'type(checkee) ==/!= "lit"
-  expr = deparenStatic(expr);
+  expr = deparen(expr);
 
   TreeOp op = expr->op(); // -V522
 
@@ -3848,8 +4565,8 @@ bool CheckerVisitor::detectTypeOfPattern(const Expr *expr, const Expr *&res_chec
 
   const BinExpr *bin = expr->asBinExpr();
 
-  const Expr *lhs = deparenStatic(bin->lhs());
-  const Expr *rhs = deparenStatic(bin->rhs());
+  const Expr *lhs = deparen(bin->lhs());
+  const Expr *rhs = deparen(bin->rhs());
 
   const LiteralExpr *l_lit = lhs->op() == TO_LITERAL ? lhs->asLiteral() : nullptr; // -V522
   const LiteralExpr *r_lit = rhs->op() == TO_LITERAL ? rhs->asLiteral() : nullptr; // -V522
@@ -3869,7 +4586,7 @@ bool CheckerVisitor::detectTypeOfPattern(const Expr *expr, const Expr *&res_chec
 
   if (checkExpr->op() == TO_TYPEOF) { // -V522
     const UnExpr *typeOf = static_cast<const UnExpr *>(checkExpr);
-    res_checkee = deparenStatic(typeOf->argument()); // -V522
+    res_checkee = deparen(typeOf->argument()); // -V522
     res_lit = lit;
     return true;
   }
@@ -3887,7 +4604,7 @@ bool CheckerVisitor::detectTypeOfPattern(const Expr *expr, const Expr *&res_chec
     if (call->arguments().size() != 1)
       return false;
 
-    res_checkee = deparenStatic(call->arguments()[0]);
+    res_checkee = deparen(call->arguments()[0]);
     res_lit = lit;
     return true;
   }
@@ -3912,16 +4629,16 @@ bool CheckerVisitor::detectNullCPattern(TreeOp op, const Expr *cond, const Expr 
 
   const BinExpr *bin = cond->asBinExpr();
 
-  const Expr *lhs = deparenStatic(bin->lhs());
-  const Expr *rhs = deparenStatic(bin->rhs());
+  const Expr *lhs = deparen(bin->lhs());
+  const Expr *rhs = deparen(bin->rhs());
 
   if (lhs->op() != TO_NULLC && rhs->op() != TO_NULLC) // -V522
     return false;
 
   const BinExpr *nullc = lhs->op() == TO_NULLC ? lhs->asBinExpr() : rhs->asBinExpr();
   const Expr *V = lhs == nullc ? rhs : lhs;
-  const Expr *D = deparenStatic(nullc->rhs());
-  const Expr *candidate = deparenStatic(nullc->lhs());
+  const Expr *D = deparen(nullc->rhs());
+  const Expr *candidate = deparen(nullc->lhs());
 
   const Expr *reciever = extractReceiver(candidate);
 
@@ -3946,7 +4663,7 @@ void CheckerVisitor::speculateIfConditionHeuristics(const Expr *cond, VarScope *
 #define NULL_CHECK_F 1
 
 void CheckerVisitor::speculateIfConditionHeuristics(const Expr *cond, VarScope *thenScope, VarScope *elseScope, std::unordered_set<const Expr *> &visited, int32_t evalId, unsigned flags, bool inv) {
-  cond = deparenStatic(cond);
+  cond = deparen(cond);
 
   if (visited.find(cond) != visited.end()) {
     return;
@@ -4011,8 +4728,8 @@ void CheckerVisitor::speculateIfConditionHeuristics(const Expr *cond, VarScope *
     // o?.f ?? false
     // o?.f ?? true
     const BinExpr *bin = cond->asBinExpr();
-    const Expr *lhs = deparenStatic(bin->lhs());
-    const Expr *rhs = deparenStatic(bin->rhs());
+    const Expr *lhs = deparen(bin->lhs());
+    const Expr *rhs = deparen(bin->rhs());
 
     if (rhs->op() != TO_LITERAL) { // -V522
       return;
@@ -4078,7 +4795,7 @@ void CheckerVisitor::speculateIfConditionHeuristics(const Expr *cond, VarScope *
     currentScope = thenScope;
     const CallExpr *call = cond->asCallExpr();
     for (auto parg : call->arguments()) {
-      auto arg = deparenStatic(parg);
+      auto arg = deparen(parg);
       if (arg->op() == TO_ID) { // -V522
         setValueFlags(arg, 0, RT_NULL);
       }
@@ -4123,17 +4840,22 @@ void CheckerVisitor::speculateIfConditionHeuristics(const Expr *cond, VarScope *
   }
 
   if (op == TO_GETSLOT || op == TO_GETFIELD) {
-    // x?[y]
     const AccessExpr *acc = static_cast<const AccessExpr *>(cond);
-    const Expr *reciever = extractReceiver(deparenStatic(acc->receiver()));
+    const Expr *reciever = extractReceiver(deparen(acc->receiver()));
 
-    if (reciever && thenScope) {
+    if (thenScope) {
       currentScope = thenScope;
-      setValueFlags(reciever, 0, RT_NULL);
+      setValueFlags(cond, 0, RT_NULL);
+      if (reciever)
+        setValueFlags(reciever, 0, RT_NULL);
+    }
+    if (elseScope && (flags & NULL_CHECK_F)) {
+      currentScope = elseScope;
+      setValueFlags(cond, RT_NULL, 0);
     }
 
     if (op == TO_GETSLOT) {
-      const Expr *key = deparenStatic(acc->asGetSlot()->key());
+      const Expr *key = deparen(acc->asGetSlot()->key());
       if (thenScope) {
         currentScope = thenScope;
         setValueFlags(key, 0, RT_NULL);
@@ -4147,8 +4869,8 @@ void CheckerVisitor::speculateIfConditionHeuristics(const Expr *cond, VarScope *
 
   if (op == TO_EQ) {
     const BinExpr *bin = cond->asBinExpr();
-    const Expr *lhs = deparenStatic(bin->lhs());
-    const Expr *rhs = deparenStatic(bin->rhs());
+    const Expr *lhs = deparen(bin->lhs());
+    const Expr *rhs = deparen(bin->rhs());
 
     const LiteralExpr *lhs_lit = lhs->op() == TO_LITERAL ? lhs->asLiteral() : nullptr; // -V522
     const LiteralExpr *rhs_lit = rhs->op() == TO_LITERAL ? rhs->asLiteral() : nullptr; // -V522
@@ -4166,9 +4888,11 @@ void CheckerVisitor::speculateIfConditionHeuristics(const Expr *cond, VarScope *
 
     const Expr *receiver = extractReceiver(testee);
 
-    if (receiver && thenScope) {
+    if (thenScope) {
       currentScope = thenScope;
-      setValueFlags(receiver, 0, RT_NULL);
+      setValueFlags(testee, 0, RT_NULL);
+      if (receiver)
+        setValueFlags(receiver, 0, RT_NULL);
       currentScope = thisScope;
     }
 
@@ -4176,8 +4900,8 @@ void CheckerVisitor::speculateIfConditionHeuristics(const Expr *cond, VarScope *
 
   if (isRelationOperator(op)) {
     const BinExpr *bin = cond->asBinExpr();
-    const Expr *lhs = deparenStatic(bin->lhs());
-    const Expr *rhs = deparenStatic(bin->rhs());
+    const Expr *lhs = deparen(bin->lhs());
+    const Expr *rhs = deparen(bin->rhs());
 
     const Id *lhs_id = lhs->op() == TO_ID ? lhs->asId() : nullptr; // -V522
     const Id *rhs_id = rhs->op() == TO_ID ? rhs->asId() : nullptr; // -V522
@@ -4202,36 +4926,19 @@ void CheckerVisitor::speculateIfConditionHeuristics(const Expr *cond, VarScope *
     assert(typeCheckee && typeLit);
 
     const Id *checkeeId = extractReceiver(typeCheckee);
-    if (!checkeeId)
-      return;
-
-    bool nullCheck = strcmp(typeLit->s(), "null") == 0; // todo: should it be more precise in case of avaliable names
-    bool accessCheck = typeCheckee != checkeeId;
-
-    // if it's null check we could know for sure that true-branch implies NULL and false-branch implies NON_NULL
-    // if it's not a null check we could only guarantee that true-branch implies NON_NULL
-    unsigned pt = 0, nt = 0, pe = 0, ne = 0;
-
-    if (nullCheck) {
-      if (accessCheck) {
-        ne = RT_NULL;
-      }
-      else {
-        pt = RT_NULL;
-        ne = RT_NULL;
-      }
-    }
-    else {
-      nt = RT_NULL;
-    }
+    bool nullCheck = strcmp(typeLit->s(), "null") == 0;
 
     if (thenScope) {
       currentScope = thenScope;
-      setValueFlags(checkeeId, pt, nt);
+      setValueFlags(typeCheckee, nullCheck ? RT_NULL : 0, nullCheck ? 0 : RT_NULL);
+      if (checkeeId && !nullCheck)
+        setValueFlags(checkeeId, 0, RT_NULL);
     }
     if (elseScope) {
       currentScope = elseScope;
-      setValueFlags(checkeeId, pe, ne);
+      setValueFlags(typeCheckee, 0, nullCheck ? RT_NULL : 0);
+      if (checkeeId && nullCheck)
+        setValueFlags(checkeeId, 0, RT_NULL);
     }
 
     currentScope = thisScope; // -V519
@@ -4271,14 +4978,35 @@ void CheckerVisitor::speculateIfConditionHeuristics(const Expr *cond, VarScope *
 
   if (op == TO_INSTANCEOF || op == TO_IN) {
     const BinExpr *bin = cond->asBinExpr();
-    const Expr *lhs = bin->lhs();
-    const Expr *rhs = bin->rhs();
+    const Expr *lhs = deparen(bin->lhs());
+    const Expr *rhs = deparen(bin->rhs());
+    if (!lhs || !rhs)
+      return;
 
     const Expr *checkee = extractReceiver(lhs);
 
-    if (checkee && thenScope) {
+    if (op == TO_INSTANCEOF) {
+      SQObjectPtr type;
+      if (const ExternalValue *value = findExternalValue(rhs))
+        type = value->value;
+      else if (rhs->op() == TO_GETFIELD) {
+        const GetFieldExpr *field = rhs->asGetField();
+        const ExternalValue *container = findExternalValue(field->receiver());
+        if (container && sq_istable(container->value))
+          _table(container->value)->GetStr(field->fieldName(), strlen(field->fieldName()), type);
+      }
+      if (sq_isclass(type)) {
+        const SQClass *cls = _class(type);
+        if (cls->_is_builtin_type && cls->_builtin_type_id == OT_NULL)
+          return speculateIfConditionHeuristics(lhs, elseScope, thenScope, visited, evalId, flags | NULL_CHECK_F, false);
+      }
+    }
+
+    if (thenScope) {
       currentScope = thenScope;
-      setValueFlags(checkee, 0, RT_NULL);
+      setValueFlags(lhs, 0, RT_NULL);
+      if (checkee)
+        setValueFlags(checkee, 0, RT_NULL);
     }
 
     if (op == TO_IN) {
@@ -4460,7 +5188,7 @@ const char *CheckerVisitor::findSlotNameInStack(const Node *decl) {
       assert(slot.sst == SST_TABLE_MEMBER);
       Expr *lhs = slot.member->key;
       Expr *rhs = slot.member->value;
-      if (rhs == decl) {
+      if (rhs == decl && slot.member->hasKey()) {
         if (lhs->op() == TO_LITERAL) {
             if (lhs->asLiteral()->kind() == LK_STRING) {
               return lhs->asLiteral()->s();
@@ -4618,6 +5346,123 @@ void CheckerVisitor::checkAccessNullable(const AccessExpr *acc) {
   }
 }
 
+const Expr *CheckerVisitor::findEmptyContainerValue(const Expr *e, std::unordered_set<const Expr *> &visited, bool conditional) {
+  e = deparen(e);
+
+  if (!e || visited.find(e) != visited.end())
+    return nullptr;
+
+  visited.emplace(e);
+
+  if (const Expr *empty = asEmptyContainerLiteral(e))
+    return conditional ? empty : nullptr;
+
+  if (e->op() == TO_NULLC)
+    return findEmptyContainerValue(static_cast<const BinExpr *>(e)->rhs(), visited, true);
+
+  if (e->op() == TO_TERNARY) {
+    const TerExpr *t = static_cast<const TerExpr *>(e);
+    const Expr *r = findEmptyContainerValue(t->b(), visited, true);
+    return r ? r : findEmptyContainerValue(t->c(), visited, true);
+  }
+
+  const Expr *ev = deparen(maybeEval(e));
+
+  if (ev && ev != e)
+    return findEmptyContainerValue(ev, visited, false);
+
+  if (e->op() == TO_ID) {
+    const ValueRef *v = findValueForExpr(e);
+    if (v && v->info && v->info->kind == SK_PARAM && v->state == VRS_UNKNOWN && !v->assigned) {
+      const ParamDecl *p = v->info->declarator.p;
+      if (p && p->hasDefaultValue())
+        return findEmptyContainerValue(p->defaultValue(), visited, true);
+    }
+  }
+
+  return nullptr;
+}
+
+bool CheckerVisitor::isEnclosingLoopVariable(const char *name) {
+  const ValueRef *v = findValueInScopes(name);
+  if (v && v->info && v->info->kind == SK_FOREACH)
+    return true;
+
+  for (auto it = nodeStack.rbegin(); it != nodeStack.rend(); ++it) {
+    if (it->sst != SST_NODE || it->n->op() != TO_FOR)
+      continue;
+
+    const Node *init = static_cast<const ForStatement *>(it->n)->initializer();
+    if (!init)
+      continue;
+
+    if (init->op() == TO_VAR) {
+      if (strcmp(static_cast<const VarDecl *>(init)->name(), name) == 0)
+        return true;
+    }
+    else if (init->op() == TO_DECL_GROUP) {
+      for (auto d : static_cast<const DeclGroup *>(init)->declarations())
+        if (strcmp(d->name(), name) == 0)
+          return true;
+    }
+  }
+
+  return false;
+}
+
+void CheckerVisitor::checkAccessPotentiallyEmpty(const AccessExpr *acc) {
+  if (isEffectsGatheringPass)
+    return;
+
+  if (isSafeAccess(acc))
+    return;
+
+  const Node *parent = nullptr;
+  for (auto it = nodeStack.rbegin(); it != nodeStack.rend(); ++it) {
+    if (it->sst == SST_NODE) {
+      parent = it->n;
+      break;
+    }
+  }
+
+  if (parent) {
+    if (parent->op() == TO_CALL && deparen(static_cast<const CallExpr *>(parent)->callee()) == acc)
+      return;
+
+    if (parent->op() == TO_NEWSLOT && deparen(static_cast<const BinExpr *>(parent)->lhs()) == acc)
+      return;
+  }
+
+  if (acc->op() == TO_GETSLOT) {
+    const Expr *key = deparen(acc->asGetSlot()->key());
+    if (key && key->op() == TO_ID && isEnclosingLoopVariable(key->asId()->name()))
+      return;
+  }
+
+  const Expr *r = deparen(acc->receiver());
+  if (!r)
+    return;
+
+  std::unordered_set<const Expr *> visited;
+  const Expr *empty = findEmptyContainerValue(r, visited, false);
+
+  if (!empty)
+    return;
+
+  if (r->op() == TO_ID || r->isAccessExpr()) {
+    const ValueRef *v = findValueForExpr(r);
+    const FunctionExpr *owner = (v && v->info && v->info->ownedScope) ? v->info->ownedScope->owner : nullptr;
+    Node *scanRoot = owner ? (Node *)owner->body() : analyzedRoot;
+    if (scanRoot && ContainerFillOrTestFinder().check(r, scanRoot))
+      return;
+  }
+
+  const char *name = r->op() == TO_ID ? r->asId()->name() : "expression";
+  const char *kind = empty->op() == TO_ARRAY ? "array" : "table";
+
+  report(acc, DiagnosticsId::DI_ACCESS_POT_EMPTY, name, kind);
+}
+
 void CheckerVisitor::checkEnumConstUsage(const GetFieldExpr *acc) {
   if (isEffectsGatheringPass)
     return;
@@ -4643,6 +5488,34 @@ void CheckerVisitor::checkEnumConstUsage(const GetFieldExpr *acc) {
   constV->info->used = true;
 }
 
+void CheckerVisitor::checkRedundantSpreadGuard(const Expr *spread, bool intoTable) {
+  if (isEffectsGatheringPass)
+    return;
+
+  const Expr *source = deparenInlineConst(spreadSourceOf(const_cast<Expr *>(spread)));
+  if (!source || source->op() != TO_NULLC)
+    return;
+
+  const Expr *fallback = deparenInlineConst(source->asBinExpr()->rhs());
+  if (!fallback)
+    return;
+
+  const Expr *empty = asEmptyContainerLiteral(fallback);
+  if (!empty || (empty->op() == TO_TABLE) != intoTable)
+    return;
+
+  report(source, DiagnosticsId::DI_REDUNDANT_SPREAD_GUARD, intoTable ? "table" : "array");
+}
+
+void CheckerVisitor::visitArrayExpr(ArrayExpr *arr) {
+  for (const Expr *element : arr->initializers()) {
+    if (element->op() == TO_SPREAD)
+      checkRedundantSpreadGuard(element, false);
+  }
+
+  Visitor::visitArrayExpr(arr);
+}
+
 void CheckerVisitor::visitTableExpr(TableExpr *table) {
   checkFunctionSimilarity(table);
 
@@ -4651,10 +5524,14 @@ void CheckerVisitor::visitTableExpr(TableExpr *table) {
     slot.sst = SST_TABLE_MEMBER;
     slot.member = &member;
 
-    checkKeyNameMismatch(member.key, member.value);
+    if (member.hasKey())
+      checkKeyNameMismatch(member.key, member.value);
+    else
+      checkRedundantSpreadGuard(member.value, true);
 
     nodeStack.push_back(slot);
-    member.key->visit(this);
+    if (member.hasKey())
+      member.key->visit(this);
     member.value->visit(this);
     nodeStack.pop_back();
   }
@@ -4666,8 +5543,15 @@ void CheckerVisitor::visitClassExpr(ClassExpr *klass) {
   if (klass->classKey())
     klass->classKey()->visit(this);
 
-  if (klass->classBase())
+  if (klass->classBase()) {
     klass->classBase()->visit(this);
+    // The VM reads the base once, where it creates the class.
+    // A loop pass that reads another base makes it unknown, so the chain has no cycles.
+    const Expr *base = deparenInlineConst(maybeEval(klass->classBase()));
+    auto it = classBases.emplace(klass, base).first;
+    if (base == klass || it->second != base)
+      it->second = nullptr;
+  }
 
   visitTableExpr(klass);
 
@@ -4748,7 +5632,6 @@ void CheckerVisitor::applyAssignmentToScope(const BinExpr *bin) {
   ValueRef *v = findValueInScopes(name);
 
   if (!v) {
-    // TODO: what if declarator == null
     SymbolInfo *info = makeSymbolInfo(SK_VAR);
     v = makeValueRef(info);
     currentScope->symbols[name] = v;
@@ -4764,7 +5647,6 @@ void CheckerVisitor::applyAssignmentToScope(const BinExpr *bin) {
   v->externalValue = findExternalValue(rhs);
   v->flagsNegative = v->flagsPositive = 0;
   v->assigned = true;
-  v->lastAssigneeScope = currentScope;
   v->evalIndex = currentScope->evalId;
 
   if (isPotentiallyNullable(rhs)) {
@@ -4815,7 +5697,6 @@ void CheckerVisitor::applyBinaryToScope(const BinExpr *bin) {
 }
 
 static const char double_colon_str[] = "::";
-static const char base_str[] = "base";
 
 int32_t CheckerVisitor::computeNameLength(const Expr *e) {
   switch (e->op()) // -V522
@@ -4824,7 +5705,6 @@ int32_t CheckerVisitor::computeNameLength(const Expr *e) {
   //case TO_GETSLOT: return computeNameLength(e->asGetSlot());
   case TO_ID: return strlen(e->asId()->name());
   case TO_ROOT_TABLE_ACCESS: return strlen(double_colon_str);
-  case TO_BASE: return strlen(base_str);
   default:
     return -1;
   }
@@ -4843,10 +5723,6 @@ void CheckerVisitor::computeNameRef(const Expr *e, char *b, int32_t &ptr, int32_
   case TO_ROOT_TABLE_ACCESS:
     snprintf(&b[ptr], size - ptr, "%s", double_colon_str);
     ptr += strlen(double_colon_str);
-    break;
-  case TO_BASE:
-    snprintf(&b[ptr], size - ptr, "%s", base_str);
-    ptr += strlen(base_str);
     break;
   default:
     assert(0);
@@ -4871,15 +5747,7 @@ const char *CheckerVisitor::computeNameRef(const Expr *lhs, char *buffer, size_t
 }
 
 void CheckerVisitor::setValueFlags(const Expr *lvalue, unsigned pf, unsigned nf) {
-
-  char buffer[128] = { 0 };
-
-  const char *name = computeNameRef(lvalue, buffer, sizeof buffer);
-
-  if (!name)
-    return;
-
-  ValueRef *v = findValueInScopes(name);
+  ValueRef *v = findValueInScopes(lvalue);
 
   if (v) {
     v->flagsPositive |= pf;
@@ -4890,21 +5758,36 @@ void CheckerVisitor::setValueFlags(const Expr *lvalue, unsigned pf, unsigned nf)
 }
 
 const ValueRef *CheckerVisitor::findValueForExpr(const Expr *e) {
-  e = deparenStatic(e);
+  e = deparen(e);
   if (!e) return nullptr;
 
   if (auto it = astValues.find(e); it != astValues.end())
     return it->second;
 
+  return findValueInScopes(e);
+}
+
+ValueRef *CheckerVisitor::findValueInScopes(const Expr *e) {
+  e = deparen(e);
+  if (!e) return nullptr;
+
   char buffer[128] = { 0 };
 
   const char *n = computeNameRef(e, buffer, sizeof buffer);
 
-  if (!n) {
-    return nullptr;
-  }
+  if (n)
+    return findValueInScopes(n);
 
-  return findValueInScopes(n);
+  if (!e->isAccessExpr())
+    return nullptr;
+
+  for (VarScope *scope = currentScope; scope; scope = scope->parent)
+    for (const auto &symbol : scope->symbols) {
+      ValueRef *value = symbol.second;
+      if (value->state == VRS_UNKNOWN && value->expression && _equalChecker.check(e, value->expression))
+        return value;
+    }
+  return nullptr;
 }
 
 bool CheckerVisitor::isSafeAccess(const AccessExpr *acc) {
@@ -4928,7 +5811,7 @@ bool CheckerVisitor::isPotentiallyNullable(const Expr *e) {
 
 bool CheckerVisitor::isPotentiallyNullable(const Expr *e, std::unordered_set<const Expr *> &visited) {
 
-  e = deparenStatic(e);
+  e = deparen(e);
 
   auto existed = visited.find(e);
   if (existed != visited.end()) {
@@ -4998,7 +5881,51 @@ bool CheckerVisitor::isPotentiallyNullable(const Expr *e, std::unordered_set<con
 
   if (e->op() == TO_TERNARY) {
     const TerExpr *t = static_cast<const TerExpr *>(e);
-    return isPotentiallyNullable(t->b(), visited) || isPotentiallyNullable(t->c(), visited);
+    VarScope *trunkScope = currentScope;
+    VarScope *thenScope = trunkScope->copy(arena);
+    currentScope = thenScope;
+    auto trackBranchValue = [&](const Expr *arm) {
+      arm = deparen(arm);
+      if (!arm || !arm->isAccessExpr() || CallExistsChecker().check(arm)
+        || ModificationChecker().check(const_cast<Expr *>(arm)))
+        return;
+      if (findValueInScopes(arm))
+        return;
+      const char *name = computeNameRef(arm, nullptr, 0);
+      if (!name) {
+        char buffer[64];
+        size_t size = snprintf(buffer, sizeof(buffer), "$nullable.%p", static_cast<const void *>(arm)) + 1;
+        char *copy = reinterpret_cast<char *>(arena->allocate(size));
+        memcpy(copy, buffer, size);
+        name = copy;
+      }
+      SymbolInfo *info = makeSymbolInfo(SK_VAR);
+      info->ownedScope = currentScope;
+      ValueRef *value = makeValueRef(info);
+      value->state = VRS_UNKNOWN;
+      value->expression = arm;
+      declareSymbol(name, value);
+    };
+    trackBranchValue(t->b());
+    trackBranchValue(t->c());
+    VarScope *elseScope = thenScope->copy(arena);
+    currentScope = trunkScope;
+
+    speculateIfConditionHeuristics(t->a(), thenScope, elseScope);
+
+    currentScope = thenScope;
+    auto thenVisited = visited;
+    bool bNullable = isPotentiallyNullable(t->b(), thenVisited);
+
+    currentScope = elseScope;
+    auto elseVisited = visited;
+    bool cNullable = isPotentiallyNullable(t->c(), elseVisited);
+
+    currentScope = trunkScope;
+    thenScope->~VarScope();
+    elseScope->~VarScope();
+
+    return bNullable || cNullable;
   }
 
   v = findValueForExpr(e);
@@ -5021,7 +5948,7 @@ bool CheckerVisitor::couldBeString(const Expr *e) {
   if (!e)
     return false;
 
-  e = deparenStatic(e);
+  e = deparen(e);
 
   if (e->op() == TO_LITERAL) { // -V522
     return e->asLiteral()->kind() == LK_STRING;
@@ -5080,7 +6007,7 @@ const Expr *CheckerVisitor::maybeEval(const Expr *e, int32_t &evalId, std::unord
 
   visited.emplace(e);
 
-  e = deparenStatic(e);
+  e = deparen(e);
   const ValueRef *v = findValueForExpr(e);
 
   if (!v) {
@@ -5148,7 +6075,7 @@ void CheckerVisitor::computeNameRef(const GetFieldExpr *access, char *b, int32_t
 }
 
 const ExternalValue *CheckerVisitor::findExternalValue(const Expr *e) {
-  e = deparenStatic(e);
+  e = deparen(e);
   if (!e) return nullptr;
 
   if (const ValueRef *v = findValueForExpr(e); v && v->externalValue)
@@ -5159,36 +6086,30 @@ const ExternalValue *CheckerVisitor::findExternalValue(const Expr *e) {
 
 
 const FunctionInfo *CheckerVisitor::findFunctionInfo(const Expr *e, bool &isCtor) {
-  const Expr *ee = maybeEval(e);
-
-  if (ee->op() == TO_FUNCTION) {
-    return functionInfoMap[ee->asFunctionExpr()];
-  }
-
-  char buffer[128] = { 0 };
-
-  const char *name = computeNameRef(ee, buffer, sizeof buffer);
-
-  if (!name)
-    return nullptr;
-
-  const ValueRef *v = findValueInScopes(name);
-
-  if (!v || !v->hasValue() || !v->expression)
-    return nullptr;
-
-  const Expr *expr = maybeEval(v->expression);
+  const Expr *expr = deparenInlineConst(maybeEval(e));
+  if (!expr) return nullptr;
 
   if (expr->op() == TO_FUNCTION) {
     return functionInfoMap[expr->asFunctionExpr()];
   }
   else if (expr->op() == TO_CLASS) {
-    const ClassExpr *klass = expr->asClassExpr();
     isCtor = true;
-    if (FunctionExpr *ctor = klass->findConstructor())
+    if (const FunctionExpr *ctor = findClassConstructor(expr->asClassExpr()))
       return functionInfoMap[ctor];
   }
 
+  return nullptr;
+}
+
+// A class without its own constructor gets the one of its base.
+const FunctionExpr *CheckerVisitor::findClassConstructor(const ClassExpr *klass) const {
+  while (klass) {
+    if (FunctionExpr *ctor = klass->findConstructor())
+      return ctor;
+    auto it = classBases.find(klass);
+    const Expr *base = it != classBases.end() ? it->second : nullptr;
+    klass = base && base->op() == TO_CLASS ? base->asClassExpr() : nullptr;
+  }
   return nullptr;
 }
 
@@ -5201,20 +6122,8 @@ void CheckerVisitor::applyKnownInvocationToScope(const ValueRef *value) {
   }
 
   if (value->hasValue()) {
-    const Expr *expr = maybeEval(value->expression);
-    assert(expr != nullptr);
-
-    if (expr->op() == TO_FUNCTION) {
-      info = functionInfoMap[expr->asFunctionExpr()];
-    }
-    else if (expr->op() == TO_CLASS) {
-      const ClassExpr *klass = expr->asClassExpr();
-      if (FunctionExpr *ctor = klass->findConstructor())
-        info = functionInfoMap[ctor];
-    }
-    else if (expr->op() == TO_TABLE) {
-      // Tables don't have function info
-    }
+    bool isCtor;
+    info = findFunctionInfo(value->expression, isCtor);
   }
 
   if (!info) {
@@ -5258,7 +6167,7 @@ void CheckerVisitor::applyUnknownInvocationToScope() {
 }
 
 void CheckerVisitor::applyCallToScope(const CallExpr *call) {
-  const Expr *callee = deparenStatic(call->callee());
+  const Expr *callee = deparen(call->callee());
 
   if (callee->op() == TO_ID) { // -V522
     const Id *calleeId = callee->asId();
@@ -5332,13 +6241,47 @@ void CheckerVisitor::visitParamDecl(ParamDecl *p) {
     currentInfo->parameters.push_back(normalizeParamName(p->name()));
 }
 
+// The legacy `let function f()` / `let class C {}` forms parse into the same
+// AST as their assignment counterparts, so the syntax is recovered from the
+// source text: a non-assignable declaration starts at its `let` keyword.
+static const char *letDeclKeywordFromSource(SQCompilationContext &ctx, const VarDecl *decl) {
+  const char *p = ctx.findLine(decl->lineStart());
+  if (!p)
+    return nullptr;
+
+  for (int i = 0; i < decl->columnStart(); ++i, ++p) {
+    if (!*p || *p == '\n')
+      return nullptr;
+  }
+
+  auto isIdentChar = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
+
+  if (strncmp(p, "let", 3) != 0 || isIdentChar(p[3]))
+    return nullptr;
+  p += 3;
+  while (*p == ' ' || *p == '\t')
+    ++p;
+  if (strncmp(p, "function", 8) == 0 && !isIdentChar(p[8]))
+    return "function";
+  if (strncmp(p, "class", 5) == 0 && !isIdentChar(p[5]))
+    return "class";
+  return nullptr;
+}
+
 void CheckerVisitor::visitVarDecl(VarDecl *decl) {
   Visitor::visitVarDecl(decl);
+
+  checkBindingNameMismatch(decl);
+
+  if (!decl->isAssignable()) {
+    if (const char *kw = letDeclKeywordFromSource(_ctx, decl))
+      report(decl, DiagnosticsId::DI_LET_FUNCTION_STYLE, kw);
+  }
 
   SymbolInfo *info = makeSymbolInfo(decl->isAssignable() ? SK_VAR : SK_BINDING);
   ValueRef *v = makeValueRef(info);
   const Expr *init = decl->initializer();
-  const Expr *origInit = deparenStatic(init);
+  const Expr *origInit = deparen(init);
 
   // Carry the external value across an alias declaration: `let mod = require(...)`,
   // `let foo = mod.foo`, `let f = imported_fn`. Resolved against the original
@@ -5404,9 +6347,10 @@ void CheckerVisitor::visitConstDecl(ConstDecl *cnst) {
   info->ownedScope = currentScope;
   info->used = cnst->isGlobal();
 
-  declareSymbol(cnst->name(), v);
-
   Visitor::visitConstDecl(cnst);
+
+  // else the function's own name shadows it
+  declareSymbol(cnst->name(), v);
 }
 
 void CheckerVisitor::visitEnumDecl(EnumDecl *enm) {
@@ -5455,6 +6399,29 @@ void CheckerVisitor::checkDestructuredVarDefault(VarDecl *var) {
   else {
     report(var, DiagnosticsId::DI_MISSING_DESTRUCTURED_VALUE, var->name());
   }
+}
+
+static const Expr *ownLiteralInitializer(const ValueRef *v) {
+  const SymbolInfo *info = v->info;
+  const Expr *init = nullptr;
+  if (info && info->kind == SK_CONST)
+    init = info->declarator.c->value();
+  else if (info && info->kind == SK_BINDING && !info->declarator.v->isDestructured())
+    init = info->declarator.v->initializer();
+  return deparenInlineConst(init);
+}
+
+const Expr *CheckerVisitor::findLiteralValue(const Expr *e, bool &contentIsFixed) {
+  contentIsFixed = true;
+  const Expr *literal = deparenInlineConst(e);
+  if (literal && (literal->op() == TO_TABLE || literal->op() == TO_ARRAY))
+    return literal;
+
+  const ValueRef *v = findValueForExpr(e);
+  if (!v || !v->hasValue() || v->externalValue)
+    return nullptr;
+  contentIsFixed = v->info && v->info->kind == SK_CONST;
+  return ownLiteralInitializer(v);
 }
 
 void CheckerVisitor::visitDestructuringDecl(DestructuringDecl *d) {
@@ -5519,13 +6486,71 @@ void CheckerVisitor::visitDestructuringDecl(DestructuringDecl *d) {
           report(d, DiagnosticsId::DI_DESTRUCTURED_TYPE_MISMATCH, GetTypeName(init));
         }
       }
+      return;
     }
-    else if (v->expression && v->expression->op() == TO_TABLE) {
-      // TODO: check table destructuring
+  }
+
+  bool contentIsFixed = false;
+  const Expr *literal = findLiteralValue(d->initExpression(), contentIsFixed);
+  checkDestructuredLiteral(d, literal, contentIsFixed, nullptr);
+}
+
+bool CheckerVisitor::checkDestructuredLiteral(DestructuringDecl *d, const Expr *init, bool contentIsFixed,
+                                              const Expr *argument) {
+  if (!init || (init->op() != TO_TABLE && init->op() != TO_ARRAY))
+    return false;
+
+  const bool isTable = init->op() == TO_TABLE;
+  if (d->type() != (isTable ? DT_TABLE : DT_ARRAY)) {
+    report(argument ? static_cast<const Node *>(argument) : d, DiagnosticsId::DI_DESTRUCTURED_TYPE_MISMATCH,
+           isTable ? "table" : "array");
+    return true;
+  }
+
+  if (!contentIsFixed)
+    return false;
+
+  bool reported = false;
+  auto onMissingValue = [&](VarDecl *var) {
+    if (!argument) {
+      checkDestructuredVarDefault(var);
     }
-    else if (v->expression && v->expression->op() == TO_ARRAY) {
-      // TODO: check array destructuring
+    else if (!var->initializer()) {
+      report(argument, DiagnosticsId::DI_MISSING_DESTRUCTURED_VALUE, var->name());
+      reported = true;
     }
+  };
+
+  if (isTable) {
+    for (auto var : d->declarations())
+      if (tableLiteralLacksKey(init->asTableExpr(), var->name()))
+        onMissingValue(var);
+  }
+  else {
+    const auto &values = static_cast<const ArrayExpr *>(init)->initializers();
+    for (const Expr *value : values)
+      if (value->op() == TO_SPREAD)
+        return false;
+
+    size_t index = 0;
+    for (auto var : d->declarations())
+      if (index++ >= values.size())
+        onMissingValue(var);
+  }
+  return reported;
+}
+
+void CheckerVisitor::checkDestructuredArguments(const CallExpr *callExpr, const FunctionExpr *decl) {
+  const auto &args = callExpr->arguments();
+  const auto &params = decl->parameters();
+  for (size_t i = 0; i < params.size() && i < args.size(); ++i) {
+    DestructuringDecl *d = params[i]->getDestructuring();
+    if (!d)
+      continue;
+    bool contentIsFixed = false;
+    const Expr *literal = findLiteralValue(args[i], contentIsFixed);
+    if (checkDestructuredLiteral(d, literal, contentIsFixed, args[i]))
+      report(params[i], DiagnosticsId::DI_SEE_OTHER, "the parameter");
   }
 }
 
@@ -5537,7 +6562,6 @@ void CheckerVisitor::visitImportStatement(ImportStmt *import) {
   // the binding) live in independent channels on ValueRef.
   auto declareSlot = [&](int line, int col, const char *name) {
     ValueRef *existing = findValueInScopes(name);
-    assert(existing && existing->externalValue);
 
     ImportInfo *importInfo = (ImportInfo *)arena->allocate(sizeof(ImportInfo));
     importInfo->line = line;
@@ -5549,6 +6573,14 @@ void CheckerVisitor::visitImportStatement(ImportStmt *import) {
     info->ownedScope = currentScope;
 
     ValueRef *v = makeValueRef(info);
+    if (!existing || !existing->externalValue) {
+      assert(sq_checkcompilationoption(_ctx.getVm(), CompilationOptions::CO_STATIC_ANALYSIS_SKIP_REQUIRE_RESOLUTION));
+      v->state = VRS_UNKNOWN;
+      v->expression = nullptr;
+      declareSymbol(name, v);
+      return;
+    }
+
     // Same value, but coords pointing at the import statement itself rather
     // than at the host-bindings entry's synthetic location -- so DI_SEE_OTHER
     // hints land on the import line. Going through attachExternalValue also
@@ -5565,6 +6597,7 @@ void CheckerVisitor::visitImportStatement(ImportStmt *import) {
       wildcardImportedModules.insert(std::string(import->moduleName));
   }
   else {
+    std::string moduleName(import->moduleName);
     bool hasWildcard = false;
     bool hasNamedSlot = false;
     const SQModuleImportSlot *firstWildcard = nullptr;
@@ -5582,13 +6615,12 @@ void CheckerVisitor::visitImportStatement(ImportStmt *import) {
       if (!firstNamedSlot)
         firstNamedSlot = &slot;
 
-      if (!importedModuleSlots.insert(std::string(slot.name)).second) {
+      if (!importedModuleSlots.insert(moduleName + ':' + slot.name).second) {
         report(slot.line, slot.column, (int)strlen(slot.name),
           DiagnosticsId::DI_DUPLICATE_IMPORT, slot.name);
       }
     }
 
-    std::string moduleName(import->moduleName);
     bool hadWildcard = wildcardImportedModules.find(moduleName) != wildcardImportedModules.end();
     bool hadNamedSlot = namedSlotImportedModules.find(moduleName) != namedSlotImportedModules.end();
 
@@ -5653,6 +6685,7 @@ void CheckerVisitor::analyze(RootBlock *root, const HSQOBJECT *bindings) {
   assert(currentScope == nullptr);
   VarScope rootScope(nullptr, nullptr);
   currentScope = &rootScope;
+  analyzedRoot = root;
 
   if (bindings && sq_istable(*bindings)) {
     SQTable *table = _table(*bindings);

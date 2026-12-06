@@ -55,6 +55,16 @@ struct SQBlob : public SQStream
     }
 
     bool Resize(SQInteger n) {
+        if (!Reserve(n))
+            return false;
+
+        _size = n;
+        if(_ptr > _size)
+            _ptr = _size;
+        return true;
+    }
+
+    bool Reserve(SQInteger n) {
         if (n < 0)
             return false;
 
@@ -70,8 +80,6 @@ struct SQBlob : public SQStream
             sq_free(_alloc_ctx, _buf,_allocated);
             _buf=newbuf;
             _allocated = n;
-            if(_size > _allocated)
-                _size = _allocated;
             if(_ptr > _allocated)
                 _ptr = _allocated;
         }

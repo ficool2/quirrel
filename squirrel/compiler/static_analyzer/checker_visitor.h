@@ -112,12 +112,13 @@ class CheckerVisitor : public Visitor
   void report(int line, int col, int width, int32_t id, ...);
 
   void checkKeyNameMismatch(const Expr *key, const Expr *expr);
+  void checkBindingNameMismatch(const VarDecl *decl);
 
   void checkAlwaysTrueOrFalse(const Expr *expr);
 
   void checkIdUsed(const Id *id, const Node *p, ValueRef *v);
 
-  void reportIfCannotBeNull(const Expr *checkee, const Expr *n, const char *loc);
+  bool reportIfCannotBeNull(const Expr *checkee, const Expr *n, const char *loc);
   void reportModifyIfContainer(const Expr *e, const Expr *mod);
   void checkForgotSubst(const LiteralExpr *l);
   void checkContainerModification(const UnExpr *expr);
@@ -155,6 +156,7 @@ class CheckerVisitor : public Visitor
   void checkDuplicateTernaryCondition(const TerExpr *expr);
   void checkExtendToAppend(const CallExpr *callExpr);
   void checkMergeEmptyTable(const CallExpr *callExpr);
+  void checkRedundantSpreadGuard(const Expr *spread, bool intoTable);
   void checkEmptyArrayResize(const CallExpr *callExpr);
   void checkAlreadyRequired(const CallExpr *callExpr);
   void resolveRequire(const CallExpr *call, const char *moduleName);
@@ -165,20 +167,25 @@ class CheckerVisitor : public Visitor
   void checkCallFromRoot(const CallExpr *callExpr);
   void checkForbiddenParentDir(const CallExpr *callExpr);
   void checkFormatArguments(const CallExpr *callExpr);
+  void checkSubstArguments(const CallExpr *callExpr);
   void checkArguments(const CallExpr *callExpr);
+  bool checkConditionalCalleeArity(const CallExpr *callExpr);
   void checkContainerModification(const CallExpr *expr);
   void checkUnwantedModification(const CallExpr *expr);
+  void checkMutatingSharedDefault(const CallExpr *expr);
+  void checkMutatingSharedDefault(const BinExpr *expr);
+  void checkMutatingSharedDefault(const IncExpr *expr);
+  void checkMutatingSharedDefault(const UnExpr *expr);
   void checkCannotBeNull(const CallExpr *expr);
   void checkBooleanLambda(const CallExpr *expr);
   void checkCallbackReturnValue(const CallExpr *expr);
   void checkCallbackShouldNotReturn(const CallExpr *expr);
+  void checkSameArgsInCall(const CallExpr *expr);
   void checkBoolIndex(const GetSlotExpr *expr);
   void checkNullableIndex(const GetSlotExpr *expr);
   void checkGlobalAccess(const GetFieldExpr *expr);
   void checkAccessFromStatic(const GetFieldExpr *expr);
   void checkExternalField(const GetFieldExpr *expr);
-
-  bool hasDynamicContent(const SQObject &container);
 
   bool findIfWithTheSameCondition(const Expr * condition, const IfStatement * elseNode, const Expr *&duplicated) {
     if (_equalChecker.check(condition, elseNode->condition())) {
@@ -229,6 +236,9 @@ class CheckerVisitor : public Visitor
   }
 
   bool shouldCallResultBeUtilized(const char *name, const CallExpr *call);
+  const char *findNodiscardKind(const CallExpr *call);
+  SQClass *findTypeClass(const Expr *receiver, const char *method);
+  bool resolveCallee(const Expr *callee, SQObjectPtr &value);
 
   void checkUnterminatedLoop(LoopStatement *loop);
   void checkVariableMismatchForLoop(ForStatement *loop);
@@ -248,7 +258,7 @@ class CheckerVisitor : public Visitor
   void checkFunctionPairSimilarity(const FunctionExpr *f1, const FunctionExpr *f2);
 
   void checkAssignExpressionSimilarity(const Block *b);
-  void checkUnutilizedResult(const ExprStatement *b);
+  const CallExpr *checkUnutilizedResult(const ExprStatement *b, bool &nameLike);
   void checkNullableContainer(const ForeachStatement *loop);
   void checkMissedBreak(const SwitchStatement *swtch);
 
@@ -258,7 +268,12 @@ class CheckerVisitor : public Visitor
 
   void checkAccessNullable(const DestructuringDecl *d);
   void checkAccessNullable(const AccessExpr *acc);
+  void checkAccessPotentiallyEmpty(const AccessExpr *acc);
+  const Expr *findEmptyContainerValue(const Expr *e, std::unordered_set<const Expr *> &visited, bool conditional);
+  bool isEnclosingLoopVariable(const char *name);
   void checkEnumConstUsage(const GetFieldExpr *acc);
+  const ParamDecl *findMutatedSharedDefaultParam(const Expr *receiver);
+  void reportMutatingSharedDefault(const Expr *receiver, const Node *mod);
 
   enum StackSlotType {
     SST_NODE,
@@ -303,12 +318,15 @@ class CheckerVisitor : public Visitor
   std::unordered_set<std::string> namedSlotImportedModules;
 
   std::unordered_map<const Node *, ValueRef *> astValues;
+  std::unordered_map<const ClassExpr *, const Expr *> classBases;
 
   Arena *arena;
 
   ExternalValueTable externalValues; // Declared after arena and ctx for correct life time
 
   FunctionInfo *currentInfo;
+
+  Node *analyzedRoot; // scan fallback for symbols owned by the root scope
 
   void declareSymbol(const char *name, ValueRef *v);
   void pushFunctionScope(VarScope *functionScope, const FunctionExpr *decl);
@@ -325,11 +343,13 @@ class CheckerVisitor : public Visitor
   const char *computeNameRef(const Expr *lhs, char *buffer, size_t bufferSize);
 
   ValueRef *findValueInScopes(const char *ref);
+  ValueRef *findValueInScopes(const Expr *expr);
   void applyKnownInvocationToScope(const ValueRef *ref);
   void applyUnknownInvocationToScope();
 
   const ExternalValue *findExternalValue(const Expr *e);
   const FunctionInfo *findFunctionInfo(const Expr *e, bool &isCtor);
+  const FunctionExpr *findClassConstructor(const ClassExpr *klass) const;
 
   void setValueFlags(const Expr *lvalue, unsigned pf, unsigned nf);
   const ValueRef *findValueForExpr(const Expr *e);
@@ -362,7 +382,14 @@ class CheckerVisitor : public Visitor
 
   LiteralExpr trueValue, falseValue, nullValue;
 
+  struct LoopCannotBeNullCheck {
+    const Expr *reportee;
+    const char *loc;
+  };
+  enum LoopConditionCheckPass { LCCP_NONE, LCCP_INITIAL, LCCP_FINAL };
   bool isEffectsGatheringPass;
+  LoopConditionCheckPass loopConditionCheckPass;
+  std::vector<LoopCannotBeNullCheck> *loopCannotBeNullChecks;
 
   void putIntoGlobalNamesMap(std::unordered_map<std::string, std::vector<IdLocation>> &map, enum DiagnosticsId diag, const char *name, const Node *d);
   void storeGlobalDeclaration(const char *name, const Node *d);
@@ -375,12 +402,15 @@ public:
     , arena(ctx.arena())
     , externalValues(ctx.arena())
     , currentInfo(nullptr)
+    , analyzedRoot(nullptr)
     , currentScope(nullptr)
     , breakScope(nullptr)
     , trueValue(SourceSpan::invalid(), true)
     , falseValue(SourceSpan::invalid(), false)
     , nullValue(SourceSpan::invalid())
-    , isEffectsGatheringPass(false) {}
+    , isEffectsGatheringPass(false)
+    , loopConditionCheckPass(LCCP_NONE)
+    , loopCannotBeNullChecks(nullptr) {}
 
   ~CheckerVisitor();
 
@@ -414,6 +444,7 @@ public:
 
   void visitFunctionExpr(FunctionExpr *func);
 
+  void visitArrayExpr(ArrayExpr *arr);
   void visitTableExpr(TableExpr *table);
   void visitClassExpr(ClassExpr *klass);
 
@@ -446,6 +477,9 @@ public:
   void attachExternalValue(ValueRef *v, const SQObject &val, int line, int col, int width);
 
   void checkDestructuredVarDefault(VarDecl *var);
+  const Expr *findLiteralValue(const Expr *e, bool &contentIsFixed);
+  bool checkDestructuredLiteral(DestructuringDecl *d, const Expr *init, bool contentIsFixed, const Expr *argument);
+  void checkDestructuredArguments(const CallExpr *callExpr, const FunctionExpr *decl);
 
   void analyze(RootBlock *root, const HSQOBJECT *bindings);
 };

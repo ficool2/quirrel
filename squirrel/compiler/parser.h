@@ -1,7 +1,6 @@
 #pragma once
 
 #include "sqpcheader.h"
-#ifndef NO_COMPILER
 #include <algorithm>
 #include <vector>
 #include "lexer.h"
@@ -85,10 +84,13 @@ public:
     void    OptionalSemicolon();
 
     RootBlock*  parse();
+    void        parseModuleHeader(RootBlock *root);
+    bool        isImportOutsideHeader(const Expr *e) const;
     Block*      parseStatements(SourceLoc start);
     Statement*  parseStatement(bool closeframe = true);
     Expr*       parseCommaExpr(SQExpressionContext expression_context);
     Expr*       Expression(SQExpressionContext expression_context);
+    Expr*       parseSpreadOrExpression(SQExpressionContext expression_context);
 
     template<typename T> Expr *BIN_EXP(T f, enum TreeOp top, Expr *lhs);
 
@@ -124,7 +126,7 @@ public:
     unsigned parseTypeMask(bool eol_breaks_type_parsing);
     LiteralExpr* ExpectScalar();
     ConstDecl* parseConstStatement(bool global, SourceLoc globalStart = SourceLoc::invalid());
-    ConstDecl* parseConstFunctionExprStmt(bool global, SourceLoc globalStart = SourceLoc::invalid());
+    ConstDecl* parseConstFunctionExprStmt(bool global, SourceLoc declStart);
     EnumDecl* parseEnumStatement(bool global, SourceLoc globalStart = SourceLoc::invalid());
     Statement* parseExportStatement();
     void addExport(Id *nameId);
@@ -148,17 +150,15 @@ private:
     ArenaVector<DocObject *> _docObjectStack;
     DocObject _moduleDocObject;
     SQInteger _token;
+    SourceLoc _prevTokEnd = SourceLoc::invalid();
     const char *_sourcename;
     SQLexer _lex;
     SQExpressionContext _expression_context;
     SQUnsignedInteger _lang_features;
     SQVM *_vm;
-    bool _are_imports_still_allowed = true;
     std::vector<std::pair<const char *, SourceSpan>> _exports;
     const ReturnStatement *_rootReturn = nullptr;
     uint32_t _foreachDestrCounter = 0;
 };
 
 } // namespace SQCompilation
-
-#endif

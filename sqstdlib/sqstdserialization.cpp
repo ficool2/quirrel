@@ -54,6 +54,7 @@ struct SQStreamSerializer {
     STDLIB::vector<SQObjectPtr> stringList; // to keep track of strings
     STDLIB::unordered_map<SQClass *, ClassDesc> classTable;
     STDLIB::vector<SQObjectPtr> classList; // to keep track of classes
+    STDLIB::vector<SQObjectPtr> pinned; // owners of stringTable and classTable keys
     SQObjectPtr availableClasses; // null or a table of available classes (class_name -> class)
     SQObjectPtr getstateProcName;
     SQObjectPtr setstateProcName;
@@ -63,6 +64,20 @@ struct SQStreamSerializer {
 
     SQStreamSerializer() : vm(nullptr), stream(nullptr), errorString(nullptr), stringCounter(0), depth(0),
         classCounter(0) {}
+
+    struct DepthScope {
+        SQStreamSerializer *serializer;
+        ~DepthScope() { serializer->depth--; }
+    };
+
+    bool enterContainer() {
+        if (depth >= MAX_DEPTH) {
+            errorString = "Maximum deserialization depth exceeded";
+            return false;
+        }
+        depth++;
+        return true;
+    }
 
     int getCountOfParams(SQObjectPtr obj) {
         if (sq_isclosure(obj))
@@ -101,6 +116,8 @@ struct SQStreamSerializer {
             const char *className = _stringval(key);
             SQClass *cls = _class(value);
             classTable[cls] = { -1, className };
+            pinned.push_back(value);
+            pinned.push_back(key);
         }
 
         getstateProcName = SQString::Create(_ss(vm), "__getstate");
@@ -225,6 +242,7 @@ struct SQStreamSerializer {
                     }
 
                     stringTable[str] = stringCounter++;
+                    pinned.push_back(SQObjectPtr(obj));
                 }
                 else {
                     uint32_t index = it->second;
@@ -277,9 +295,15 @@ struct SQStreamSerializer {
                 stream->Write(&size32, sizeof(uint32_t));
             }
 
-            for (SQInteger i = 0; i < size; ++i)
+            SQObjectPtr arrHolder(obj);
+            for (SQInteger i = 0; i < size; ++i) {
                 if (!serializeObject(arr->_values[i]))
                     return false;
+                if (arr->Size() != size) {
+                    errorString = "Array changed during serialization";
+                    return false;
+                }
+            }
 
             depth--;
         }
@@ -311,16 +335,30 @@ struct SQStreamSerializer {
                 stream->Write(&size32, sizeof(uint32_t));
             }
 
+            SQObjectPtr tblHolder(obj);
             SQTable::_HashNode *node = tbl->_nodes;
             uint32_t count = tbl->_numofnodes_minus_one + 1;
+            SQInteger written = 0;
+            auto isUnchanged = [&]() {
+                return tbl->_nodes == node && tbl->_numofnodes_minus_one + 1 == count && tbl->CountUsed() == size;
+            };
 
             for (uint32_t i = 0; i < count; ++i) {
                 if (sq_type(node[i].key) & OT_FREE_TABLE_SLOT)
                     continue;
                 if (!serializeObject(node[i].key))
                     return false;
-                if (!serializeObject(node[i].val))
+                if (isUnchanged() && !serializeObject(node[i].val))
                     return false;
+                if (!isUnchanged()) {
+                    errorString = "Table changed during serialization";
+                    return false;
+                }
+                written++;
+            }
+            if (written != size) {
+                errorString = "Table changed during serialization";
+                return false;
             }
 
             depth--;
@@ -439,6 +477,7 @@ struct SQStreamSerializer {
         classTable.clear();
         stringList.clear();
         classList.clear();
+        pinned.clear();
         availableClasses = available_classes;
         depth = 0;
 
@@ -649,6 +688,9 @@ struct SQStreamSerializer {
             }
 
             case TP_ARRAY: {
+                if (!enterContainer())
+                    return false;
+                DepthScope depthScope{this};
                 uint32_t size = 0;
                 if (v == 0) {
                     sq_newarray(vm, 0); // empty array
@@ -689,6 +731,9 @@ struct SQStreamSerializer {
             }
 
             case TP_TABLE: {
+                if (!enterContainer())
+                    return false;
+                DepthScope depthScope{this};
                 uint32_t size = 0;
                 if (v == 0) {
                     sq_newtable(vm); // empty table
@@ -734,6 +779,9 @@ struct SQStreamSerializer {
             }
 
             case TP_INSTANCE: {
+                if (!enterContainer())
+                    return false;
+                DepthScope depthScope{this};
                 if (!fillAvailableClassNamesOnDemand())
                     return false;
                 uint32_t index = 0;
@@ -762,7 +810,7 @@ struct SQStreamSerializer {
                     }
 
                     if (!sq_isclass(classObj)) {
-                        errorString = "Available classes entry is not a class";
+                        errorString = "Value in available classes is not a class during deserialization";
                         return false;
                     }
 
@@ -887,6 +935,7 @@ struct SQStreamSerializer {
         classTable.clear();
         stringList.clear();
         classList.clear();
+        pinned.clear();
         availableClasses = available_classes;
         depth = 0;
 

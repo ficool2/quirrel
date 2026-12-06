@@ -2548,11 +2548,11 @@ void CodeGenVisitor::visitIncExpr(IncExpr *expr) {
     maybeAddInExprLine(expr);
     Expr *arg = expr->argument();
 
-    visitForTarget(arg);
-
     if ((arg->op() == TO_GETFIELD || arg->op() == TO_GETSLOT) && arg->asAccessExpr()->receiver()->op() == TO_BASE) {
         _ctx.throwError(arg, notAssignableMsg);
     }
+    
+    visitForTarget(arg);
 
     bool isPostfix = expr->form() == IF_POSTFIX;
 

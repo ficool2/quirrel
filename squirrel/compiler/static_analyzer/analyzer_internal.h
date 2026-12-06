@@ -32,14 +32,14 @@ inline const char *enumFqn(Arena *arena, const char *enumName, const char *cname
 
 
 inline int32_t strhash(const char *s) {
-  int32_t r = 0;
+  uint32_t r = 0;
   while (*s) {
     r *= 31;
-    r += *s;
+    r += (uint32_t)*s;
     ++s;
   }
 
-  return r;
+  return (int32_t)r;
 }
 
 struct StringHasher {

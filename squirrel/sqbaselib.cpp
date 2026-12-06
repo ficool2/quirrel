@@ -1388,12 +1388,19 @@ static SQInteger array_contains(HSQUIRRELVM v)
 }
 
 
-static bool _sort_compare(HSQUIRRELVM v, SQArray *arr, SQObjectPtr &a, SQObjectPtr &b,
+static bool _sort_compare(HSQUIRRELVM v, SQArray *arr, SQObjectPtr &a_ref, SQObjectPtr &b_ref,
                           const SQObjectPtr &func, SQInteger &ret)
 {
+    SQObjectPtr a = a_ref, b = b_ref;
     if (sq_isnull(func)) {
+        SQObjectPtr *valptr = arr->_values._vals;
+        SQUnsignedInteger precallsize = arr->_values.size();
         if (!v->ObjCmp(a,b,ret))
             return false;
+        if (precallsize != arr->_values.size() || valptr != arr->_values._vals) {
+            v->Raise_Error("array resized during sort operation");
+            return false;
+        }
     }
     else {
         SQInteger top = sq_gettop(v);

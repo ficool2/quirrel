@@ -2356,7 +2356,7 @@ void CodeGenVisitor::visitGetFieldExpr(GetFieldExpr *expr) {
     Expr *receiver = expr->receiver();
 
     // Handle enums
-    if (receiver->op() == TO_ID) {
+    if (receiver->op() == TO_ID && _resolve_mode == ExprChainResolveMode::Value) {
         SQObjectPtr constant;
         SQObjectPtr id = _fs->CreateString(receiver->asId()->name());
         if (IsConstant(id, constant)) {

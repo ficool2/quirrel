@@ -461,6 +461,22 @@ struct SQStreamSerializer {
 
     bool deserializeObject()
     {
+        if (depth >= MAX_DEPTH) {
+            errorString = "Maximum deserialization depth exceeded";
+            return false;
+        }
+        if (SQ_FAILED(sq_reservestack(vm, 4))) {
+            errorString = "Stack overflow during deserialization";
+            return false;
+        }
+        depth++;
+        bool ok = deserializeObjectImpl();
+        depth--;
+        return ok;
+    }
+
+    bool deserializeObjectImpl()
+    {
         uint8_t t = 0;
         if (stream->Read(&t, sizeof(t)) != sizeof(t))
             return unexpectedEndOfData();
@@ -469,12 +485,18 @@ struct SQStreamSerializer {
 
         switch (t & 0xF0) {
             case TP_NULL:
-                assert(v == 1);
+                if (v != 1) {
+                    errorString = "Invalid null encoding during deserialization";
+                    return false;
+                }
                 sq_pushnull(vm);
                 return true;
 
             case TP_BOOL: {
-                assert(v <= 1);
+                if (v > 1) {
+                    errorString = "Invalid bool encoding during deserialization";
+                    return false;
+                }
                 sq_pushbool(vm, v);
                 return true;
             }
@@ -712,7 +734,8 @@ struct SQStreamSerializer {
             }
 
             case TP_INSTANCE: {
-                fillAvailableClassNamesOnDemand();
+                if (!fillAvailableClassNamesOnDemand())
+                    return false;
                 uint32_t index = 0;
                 if (v == 0x0F) {
                     // New class, read class name
@@ -738,7 +761,10 @@ struct SQStreamSerializer {
                         return false;
                     }
 
-                    assert(sq_isclass(classObj)); // must be already checked in fillAvailableClassNamesOnDemand()
+                    if (!sq_isclass(classObj)) {
+                        errorString = "Available classes entry is not a class";
+                        return false;
+                    }
 
                     classList.push_back(classObj);
                     index = classList.size() - 1;
@@ -793,7 +819,7 @@ struct SQStreamSerializer {
                 sq_push(vm, -2); // instance
 
                 if (!deserializeObject()) {
-                    sq_pop(vm, 2);
+                    sq_settop(vm, stackbase);
                     return false;
                 }
 

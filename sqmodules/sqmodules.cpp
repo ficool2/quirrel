@@ -897,7 +897,11 @@ void SqModules::callAndClearUnloadHandlers(bool is_closing)
 {
   resetStaticMemos();
 
-  for (const Sqrat::Object &f : onModuleUnload)
+  decltype(onModuleUnload) handlers;
+  handlers.swap(onModuleUnload);
+  onModuleUnloadOwners.clear();
+
+  for (const Sqrat::Object &f : handlers)
   {
     SQInteger nparams = 0, nfreevars = 0;
     sq_pushobject(sqvm, f.GetObject());
@@ -912,8 +916,11 @@ void SqModules::callAndClearUnloadHandlers(bool is_closing)
     else
       SQRAT_ASSERT(0);
   }
-  onModuleUnload.clear();
-  onModuleUnloadOwners.clear();
+  if (is_closing)
+  {
+    onModuleUnload.clear();
+    onModuleUnloadOwners.clear();
+  }
 }
 
 

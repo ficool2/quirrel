@@ -1625,6 +1625,9 @@ SQRESULT sq_reservestack(HSQUIRRELVM v,SQInteger nsize)
         if(v->_nmetamethodscall) {
             return sq_throwerror(v,"cannot resize stack while in a metamethod");
         }
+        if(nsize < 0 || v->_top + nsize > MAX_SQ_STACK_SIZE) {
+            return sq_throwerror(v,"stack overflow, cannot resize stack");
+        }
         v->_stack.resize(v->_stack.size() + ((v->_top + nsize) - v->_stack.size()));
     }
     return SQ_OK;

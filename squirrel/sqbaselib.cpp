@@ -2206,6 +2206,8 @@ static SQInteger _closure_acall(HSQUIRRELVM v,SQBool invoke_err_handler)
 {
     SQArray *aparams=_array(stack_get(v,2));
     SQInteger nparams=aparams->Size();
+    if(SQ_FAILED(sq_reservestack(v, nparams + 1)))
+        return SQ_ERROR;
     v->Push(stack_get(v,1));
     for(SQInteger i=0;i<nparams;i++)v->Push(aparams->_values[i]);
     return SQ_SUCCEEDED(sq_call(v,nparams,SQTrue,invoke_err_handler))?1:SQ_ERROR;

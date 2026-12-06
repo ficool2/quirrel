@@ -9,7 +9,10 @@ struct SQBlob : public SQStream
         _size = size;
         _allocated = size;
         _buf = (unsigned char *)sq_malloc(_alloc_ctx, size);
-        memset(_buf, 0, _size);
+        if (_buf)
+            memset(_buf, 0, _size);
+        else
+            _size = _allocated = 0; // IsValid() reports the failure
         _ptr = 0;
     }
 
@@ -21,7 +24,16 @@ struct SQBlob : public SQStream
         if(size < 0)
             return 0;
         if(!CanAdvance(size)) {
-            GrowBufOf(_ptr + size - _size);
+            unsigned char *oldbuf = _buf;
+            SQInteger oldallocated = _allocated;
+            _buf = nullptr;
+            _allocated = 0;
+            if(!GrowBufOf(_ptr + size - _size, oldbuf, oldallocated))
+                return 0;
+            memcpy(&_buf[_ptr], buffer, size);
+            sq_free(_alloc_ctx, oldbuf, oldallocated);
+            _ptr += size;
+            return size;
         }
         memcpy(&_buf[_ptr], buffer, size);
         _ptr += size;
@@ -48,6 +60,8 @@ struct SQBlob : public SQStream
 
         if(n != _allocated) {
             unsigned char *newbuf = (unsigned char *)sq_malloc(_alloc_ctx, n);
+            if(!newbuf && n > 0)
+                return false;
             memset(newbuf,0,n);
             if(_size > n)
                 memcpy(newbuf,_buf,n);
@@ -64,15 +78,25 @@ struct SQBlob : public SQStream
         return true;
     }
 
-    void GrowBufOf(SQInteger n)
+    bool GrowBufOf(SQInteger n, unsigned char *srcbuf, SQInteger srcallocated)
     {
-        if(_size + n > _allocated) {
-            if(_size + n > _size * 2)
-                Resize(_size + n);
-            else
-                Resize(_size * 2);
+        SQInteger newsize = _size + n;
+        SQInteger newalloc = srcallocated;
+        if(newsize > srcallocated)
+            newalloc = newsize > _size * 2 ? newsize : _size * 2;
+        unsigned char *newbuf = (unsigned char *)sq_malloc(_alloc_ctx, newalloc);
+        if(!newbuf && newalloc > 0) {
+            _buf = srcbuf;
+            _allocated = srcallocated;
+            return false;
         }
-        _size = _size + n;
+        memset(newbuf, 0, newalloc);
+        if(_size > 0)
+            memcpy(newbuf, srcbuf, _size);
+        _buf = newbuf;
+        _allocated = newalloc;
+        _size = newsize;
+        return true;
     }
 
     bool CanAdvance(SQInteger n) {

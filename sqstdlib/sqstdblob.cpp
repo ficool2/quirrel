@@ -27,7 +27,7 @@ static SQInteger _blob_resize(HSQUIRRELVM v)
     SQInteger size;
     sq_getinteger(v,2,&size);
     if(!self->Resize(size))
-        return sqstd_throwerrorf(v,"resize failed, cur size=%d, requested=%d", int(self->Len()), int(size));
+        return sqstd_throwerrorf(v,"resize failed, cur size=%lld, requested=%lld", (long long)self->Len(), (long long)size);
     return 0;
 }
 
@@ -142,6 +142,11 @@ static SQInteger _blob_constructor(HSQUIRRELVM v)
 
     SQAllocContext alloc_ctx = sq_getallocctx(v);
     SQBlob *b = new (sq_malloc(alloc_ctx, sizeof(SQBlob)))SQBlob(alloc_ctx, size);
+    if(size > 0 && !b->GetBuf()) {
+        b->~SQBlob();
+        sq_free(alloc_ctx,b,sizeof(SQBlob));
+        return sq_throwerror(v, "cannot allocate blob");
+    }
     if(SQ_FAILED(sq_setinstanceup(v,1,b))) {
         b->~SQBlob();
         sq_free(alloc_ctx,b,sizeof(SQBlob));

@@ -1629,6 +1629,7 @@ SQRESULT sq_reservestack(HSQUIRRELVM v,SQInteger nsize)
             return sq_throwerror(v,"stack overflow, cannot resize stack");
         }
         v->_stack.resize(v->_stack.size() + ((v->_top + nsize) - v->_stack.size()));
+        v->RelocateOuters();
     }
     return SQ_OK;
 }

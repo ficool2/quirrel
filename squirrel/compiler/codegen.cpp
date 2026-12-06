@@ -2091,6 +2091,9 @@ void CodeGenVisitor::emitCompoundArith(SQOpcode op, SQInteger opcode, Expr *lval
           return;
         }
     }
+    
+    if (lvalue->isAccessExpr() && lvalue->asAccessExpr()->receiver()->op() == TO_BASE)
+        _ctx.throwError(lvalue, "can't assign to expression");
 
     visitForTarget(lvalue);
 

@@ -25,15 +25,6 @@ from "string" import format, printf
 from "io" import *
 
 
-WARNING: w230 (imported-never-used) Imported field 'datetime' was never used.
-testData/static_analyzer/w230_unused_import.nut:5:7
-
-from "io" import *
-import "datetime"
-       ^-------
-import "debug" as Debug
-
-
 WARNING: w230 (imported-never-used) Imported field 'Debug' was never used.
 testData/static_analyzer/w230_unused_import.nut:6:18
 

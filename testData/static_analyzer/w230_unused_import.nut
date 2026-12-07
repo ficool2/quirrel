@@ -12,5 +12,5 @@ let _str = format("value: %d", 42)
 // Unused imports (should trigger warnings):
 // - cos, tan (from math)
 // - printf (from string)
-// - datetime (whole module)
+// - datetime is not reported: bare imports bring in all fields (like import *)
 // - Debug (whole module alias)

@@ -28,4 +28,4 @@ true false null
 true true true
 4 5 4
 1 2
-the index 'tostring' (type='string') does not exist
+attempt to index a null value with 'tostring' (type='string')

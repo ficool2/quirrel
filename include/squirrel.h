@@ -432,6 +432,7 @@ SQUIRREL_API SQRESULT sq_clear(HSQUIRRELVM v,SQInteger idx,SQBool freemem = SQTr
 SQUIRREL_API SQRESULT sq_freeze(HSQUIRRELVM v, SQInteger idx);
 SQUIRREL_API SQRESULT sq_freeze_inplace(HSQUIRRELVM v, SQInteger idx);
 SQUIRREL_API SQRESULT sq_mark_pure_inplace(HSQUIRRELVM v, SQInteger idx);
+SQUIRREL_API SQRESULT sq_mark_fastcall_inplace(HSQUIRRELVM v, SQInteger idx);
 SQUIRREL_API bool sq_is_pure_function(HSQOBJECT *func);
 
 

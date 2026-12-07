@@ -42,9 +42,15 @@ template<class C, class A >
 class Class;
 
 enum class FunctionPurity {
-    Pure,
-    SideEffects,
+    SideEffects  = 0,
+    Pure         = 1 << 0,
+    Fastcall     = 1 << 1,
+    PureFastcall = Pure | Fastcall,
 };
+
+inline bool HasFunctionAttr(FunctionPurity value, FunctionPurity attr) {
+    return (int(value) & int(attr)) != 0;
+}
 
 class TableBase : public Object {
 public:
@@ -79,8 +85,10 @@ public:
         sq_newclosure(vm, func, nfreevars);
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_setparamscheck(vm, nparamscheck, typemask)));
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_setnativeclosurename(vm, -1, name)));
-        if (purity == FunctionPurity::Pure)
+        if (HasFunctionAttr(purity, FunctionPurity::Pure))
             SQRAT_VERIFY(SQ_SUCCEEDED(sq_mark_pure_inplace(vm, -1)));
+        if (HasFunctionAttr(purity, FunctionPurity::Fastcall))
+            SQRAT_VERIFY(SQ_SUCCEEDED(sq_mark_fastcall_inplace(vm, -1)));
         if (docstring)
             SQRAT_VERIFY(SQ_SUCCEEDED(sq_setnativeclosuredocstring(vm, -1, docstring)));
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_newslot(vm, -3, false)));

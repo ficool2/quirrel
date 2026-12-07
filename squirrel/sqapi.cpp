@@ -2170,6 +2170,22 @@ SQRESULT sq_mark_pure_inplace(HSQUIRRELVM v, SQInteger idx)
     return SQ_OK;
 }
 
+SQRESULT sq_mark_fastcall_inplace(HSQUIRRELVM v, SQInteger idx)
+{
+    SQObjectPtr &o = stack_get(v, idx);
+    if (sq_type(o) != OT_NATIVECLOSURE) {
+        v->Raise_Error("Type '%s' cannot be marked fastcall, only native closures can", IdType2Name(sq_type(o)));
+        return SQ_ERROR;
+    }
+    SQNativeClosure *nc = _nativeclosure(o);
+    if (nc->_noutervalues != 0 || nc->_env != nullptr) {
+        v->Raise_Error("a native closure with free variables or a bound environment cannot be fastcall");
+        return SQ_ERROR;
+    }
+    nc->_isfastcall = true;
+    return SQ_OK;
+}
+
 bool sq_is_pure_function(HSQOBJECT *func)
 {
     if (!func)

@@ -257,8 +257,10 @@ public:
         sq_newclosure(vm, func, nfreevars);
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_setparamscheck(vm, nparamscheck, typemask)));
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_setnativeclosurename(vm, -1, name)));
-        if (purity == FunctionPurity::Pure)
+        if (HasFunctionAttr(purity, FunctionPurity::Pure))
             SQRAT_VERIFY(SQ_SUCCEEDED(sq_mark_pure_inplace(vm, -1)));
+        if (HasFunctionAttr(purity, FunctionPurity::Fastcall))
+            SQRAT_VERIFY(SQ_SUCCEEDED(sq_mark_fastcall_inplace(vm, -1)));
         if (docstring)
             SQRAT_VERIFY(SQ_SUCCEEDED(sq_setnativeclosuredocstring(vm, -1, docstring)));
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_newslot(vm, -3, false)));

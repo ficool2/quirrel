@@ -145,6 +145,10 @@ public:
     const char *__filename__);
   void bindBaseLib(HSQOBJECT bindings);
 
+  // allows naming script module without having to import
+  void addToPrelude(const Sqrat::Object &key, const Sqrat::Object &value);
+  void bindPrelude(HSQOBJECT bindings);
+
 private:
   // Script API
   //   require(file_name, must_exist=true)
@@ -207,6 +211,7 @@ private:
 #endif
 
   NativeModulesMap nativeModules;
+  Sqrat::Table prelude;
 
   vector<string> runningScripts;
   vector<Sqrat::Object> onModuleUnload;

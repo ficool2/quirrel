@@ -261,6 +261,26 @@ void SqModules::bindBaseLib(HSQOBJECT bindings)
 }
 
 
+void SqModules::addToPrelude(const Sqrat::Object &key, const Sqrat::Object &value)
+{
+  if (prelude.IsNull())
+    prelude = Sqrat::Table(sqvm);
+  prelude.SetValue(key, value);
+}
+
+
+void SqModules::bindPrelude(HSQOBJECT bindings)
+{
+  if (prelude.IsNull())
+    return;
+
+  Sqrat::Table dest(bindings, sqvm);
+  Sqrat::Object::iterator it;
+  while (prelude.Next(it))
+    dest.SetValue(Sqrat::Object(it.getKey(), sqvm), Sqrat::Object(it.getValue(), sqvm));
+}
+
+
 void SqModules::bindRequireApi(HSQOBJECT bindings)
 {
   sq_pushobject(sqvm, bindings);
@@ -385,6 +405,14 @@ bool SqModules::importModules(const char *resolved_fn, Sqrat::Table &bindings_de
       break;
     }
 
+    if (import.numSlots == 0 && !import.alias)
+    {
+      out_err_msg = format_string("%s:%d:%d: bare import of '%s', use 'import \"%s\" as Name' or 'from \"%s\" import ...'",
+        resolved_fn, import.line, import.nameColumn, import.name, import.name, import.name);
+      success = false;
+      break;
+    }
+
     auto nativeIt = nativeModules.find(import.name);
     bool isNative = nativeIt != nativeModules.end();
     scriptRequirePending = !isNative;
@@ -418,17 +446,6 @@ bool SqModules::importModules(const char *resolved_fn, Sqrat::Table &bindings_de
 
       Sqrat::Table exportsTbl(exports);
 
-      if (import.numSlots == 0) // a bare import brings in every exported field
-      {
-        if (!mergeBindings(bindings_dest, exportsTbl, mergeErrorMsg))
-        {
-          out_err_msg = format_string("%s:%d:%d: %s", resolved_fn, import.line, import.nameColumn, mergeErrorMsg.c_str());
-          success = false;
-          break;
-        }
-
-        continue;
-      }
       for (int iSlot = 0; iSlot < import.numSlots; ++iSlot)
       {
         const SQModuleImportSlot &slot = import.slots[iSlot];
@@ -534,6 +551,7 @@ bool SqModules::requireModule(const char *requested_fn, bool must_exist, const c
   bindBaseLib(hBindings);
   bindModuleApi(hBindings, stateStorage, refHolder, __name__, resolvedFn.c_str());
   bindRequireApi(hBindings);
+  bindPrelude(hBindings);
 
   SQRAT_ASSERT(sq_gettop(vm) == prevTop);
 

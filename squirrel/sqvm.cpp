@@ -435,7 +435,7 @@ bool SQVM::ToString(const SQObjectPtr &o,SQObjectPtr &res)
         }
         }
     default:
-        scsprintf(buf, sizeof(buf), "(%s : 0x%p)", GetTypeName(o), (void*)_rawval(o));
+        scsprintf(buf, sizeof(buf), "(%s)", GetTypeName(o));
     }
     res = SQString::Create(_ss(this), buf);
     return true;

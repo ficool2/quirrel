@@ -518,6 +518,21 @@ void SQVM::Raise_IdxError(const SQObjectPtr &o, const SQObjectPtr &self)
             return;
         }
     }
+
+    if (sq_type(o) == OT_STRING && (sq_type(self) == OT_INSTANCE || sq_type(self) == OT_CLASS)) {
+        SQClass *cls = sq_type(self) == OT_INSTANCE ? _instance(self)->_class : _class(self);
+        while (cls && sq_type(cls->_name) != OT_STRING)
+            cls = cls->_base;
+
+        if (cls) {
+            constexpr SQInteger MAX_STR_DISPLAY = 64;
+            SQInteger len = _string(o)->_len;
+            Raise_Error("'%.*s%s' does not exist on class '%s'",
+                (int)(len > MAX_STR_DISPLAY ? MAX_STR_DISPLAY : len), _stringval(o),
+                len > MAX_STR_DISPLAY ? "..." : "", _stringval(cls->_name));
+            return;
+        }
+    }
     Raise_IdxError(o);
 }
 

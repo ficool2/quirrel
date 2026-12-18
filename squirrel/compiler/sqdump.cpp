@@ -646,6 +646,10 @@ void DumpInstructions(const StreamCB &stream, SQLineInfosHeader *lineinfos, int 
                 streamprintf(stream, "  // pop %d trap(s)", int(inst._arg0));
                 break;
 
+            case _OP_SET_CLASS_NAME:
+                streamprintf(stream, "  // set class name literal %u on r%d", unsigned(inst._arg1), int(inst._arg0));
+                break;
+
             case _OP_SET_CLASS_DOCSTRING:
                 streamprintf(stream, "  // set class docstring %u on r%d", unsigned(inst._arg1), int(inst._arg0));
                 break;

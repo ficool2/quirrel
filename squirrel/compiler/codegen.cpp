@@ -950,6 +950,9 @@ void CodeGenVisitor::visitVarDecl(VarDecl *var) {
             _fs->AddInstruction(_OP_MOVE, dest, src);
         }
 
+        if (deparen(var->initializer())->op() == TO_CLASS)
+            _fs->AddInstruction(_OP_SET_CLASS_NAME, dest, _fs->GetConstant(varName), 0, 0);
+
         if (!checkInferredType(var, var->initializer(), var->getTypeMask()))
             EmitCheckType(dest, var->getTypeMask());
     }

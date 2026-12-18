@@ -122,6 +122,7 @@ public:
     sqvector<SQNativeFieldDesc> _nativefields;
     SQObjectPtr _metamethods[MT_NUM_METHODS];
     SQUserPointer _typetag;
+    SQObjectPtr _name;
     SQRELEASEHOOK _hook;
     SQMARKHOOK _markhook;   // per-class, inherited from _base (unlike _hook)
     SQInteger _constructoridx;

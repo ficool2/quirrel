@@ -349,6 +349,8 @@ protected:
 
         // set the typetag to static TypeTag (VM-independent type identity)
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_settypetag(vm, -1, TypeTag<C>::get())));
+        if (!cd->className.empty())
+            SQRAT_VERIFY(SQ_SUCCEEDED(sq_setclassname(vm, -1, cd->className.c_str())));
 
         // add the default constructor
         this->BindConstructor(&A::New, 0);
@@ -532,6 +534,8 @@ protected:
 
         // set the typetag to static TypeTag (VM-independent type identity)
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_settypetag(vm, -1, TypeTag<C>::get())));
+        if (!cd->className.empty())
+            SQRAT_VERIFY(SQ_SUCCEEDED(sq_setclassname(vm, -1, cd->className.c_str())));
 
         // add the default constructor
         this->BindConstructor(&A::New, 0);

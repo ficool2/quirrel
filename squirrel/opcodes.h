@@ -142,6 +142,7 @@ enum AppendArrayType {
     SQ_OPCODE(_OP_SET_CLASS_DOCSTRING) \
     SQ_OPCODE(_OP_CHECK_TYPE) \
     SQ_OPCODE(_OP_FASTCALL) \
+    SQ_OPCODE(_OP_SET_CLASS_NAME) \
 
 
 #define SQ_OPCODE(id) id,

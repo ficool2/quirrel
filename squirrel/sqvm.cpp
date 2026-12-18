@@ -1990,6 +1990,12 @@ exception_restore:
                 _class(o)->_docstring_id = SQDocStringId(arg1);
                 continue;
                 }
+            SQ_VM_LBL_OP_SET_CLASS_NAME: {
+                SQObjectPtr &o = TARGET;
+                if (sq_type(o) == OT_CLASS && sq_type(_class(o)->_name) == OT_NULL)
+                    _class(o)->_name = ci->_literals[arg1];
+                continue;
+                }
             SQ_VM_LBL_OP_CHECK_TYPE:
                 if (!check_typemask(sq_type(STK(arg0)), arg1)) {
                     char buf[160];

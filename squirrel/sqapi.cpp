@@ -1232,6 +1232,18 @@ SQRESULT sq_settypetag(HSQUIRRELVM v,SQInteger idx,SQUserPointer typetag)
     return SQ_OK;
 }
 
+SQRESULT sq_setclassname(HSQUIRRELVM v,SQInteger idx,const char *name)
+{
+    SQObjectPtr &o = stack_get(v,idx);
+    if (sq_type(o) != OT_CLASS)
+        return sq_throwerror(v,"invalid object type");
+    if (name && *name)
+        _class(o)->_name = SQString::Create(_ss(v),name);
+    else
+        _class(o)->_name.Null();
+    return SQ_OK;
+}
+
 SQRESULT sq_getobjtypetag(const HSQOBJECT *o,SQUserPointer * typetag)
 {
   switch(sq_type(*o)) {

@@ -1,0 +1,7 @@
+ERROR: unfinished string
+ERROR: expected 'expression'
+ERROR: expected 'expression'
+ERROR: expected 'expression'
+ERROR: 'break' has to be in a loop block
+ERROR: Identifier 'missing' is not a compile-time constant
+ERROR: duplicate key 'x'

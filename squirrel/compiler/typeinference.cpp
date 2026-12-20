@@ -28,6 +28,7 @@ unsigned CodeGenVisitor::inferExprTypeMask(Expr *expr) {
         return expr->getTypeMask();
 
     unsigned mask = inferExprTypeMaskImpl(expr);
+    if (_ctx.hasError()) return {};
     expr->setTypeMask(mask);
     expr->setTypeInferred();
     return mask;
@@ -58,6 +59,7 @@ unsigned CodeGenVisitor::inferExprTypeMaskImpl(Expr *expr) {
 
     case TO_NEG: {
         unsigned argMask = inferExprTypeMask(static_cast<UnExpr *>(expr)->argument());
+        if (_ctx.hasError()) return {};
         if (argMask == ~0u) return ~0u;
         if (argMask & _RT_INSTANCE) return ~0u; // _unm metamethod
         return argMask & (_RT_INTEGER | _RT_FLOAT);
@@ -65,6 +67,7 @@ unsigned CodeGenVisitor::inferExprTypeMaskImpl(Expr *expr) {
 
     case TO_INC: {
         unsigned argMask = inferExprTypeMask(static_cast<IncExpr *>(expr)->argument());
+        if (_ctx.hasError()) return {};
         if (argMask == ~0u) return ~0u;
         if (argMask & _RT_INSTANCE) return ~0u; // metamethods
         return argMask & (_RT_INTEGER | _RT_FLOAT);
@@ -93,7 +96,9 @@ unsigned CodeGenVisitor::inferExprTypeMaskImpl(Expr *expr) {
     case TO_MUL: case TO_DIV: case TO_SUB: case TO_MOD: {
         BinExpr *bin = expr->asBinExpr();
         unsigned lm = inferExprTypeMask(bin->lhs());
+        if (_ctx.hasError()) return {};
         unsigned rm = inferExprTypeMask(bin->rhs());
+        if (_ctx.hasError()) return {};
         if (lm == ~0u || rm == ~0u) return ~0u;
         if ((lm | rm) & _RT_INSTANCE) return ~0u; // _mul/_div/_sub/_modulo metamethods
         if ((lm & ~(_RT_INTEGER | _RT_FLOAT)) || (rm & ~(_RT_INTEGER | _RT_FLOAT)))
@@ -111,7 +116,9 @@ unsigned CodeGenVisitor::inferExprTypeMaskImpl(Expr *expr) {
     case TO_ADD: {
         BinExpr *bin = expr->asBinExpr();
         unsigned lm = inferExprTypeMask(bin->lhs());
+        if (_ctx.hasError()) return {};
         unsigned rm = inferExprTypeMask(bin->rhs());
+        if (_ctx.hasError()) return {};
         if (lm == ~0u || rm == ~0u) return ~0u;
         if ((lm | rm) & _RT_INSTANCE) return ~0u; // _add metamethod
         // String concat: if either side is definitely string, result is string
@@ -131,7 +138,9 @@ unsigned CodeGenVisitor::inferExprTypeMaskImpl(Expr *expr) {
     case TO_OROR: case TO_ANDAND: {
         BinExpr *bin = expr->asBinExpr();
         unsigned lm = inferExprTypeMask(bin->lhs());
+        if (_ctx.hasError()) return {};
         unsigned rm = inferExprTypeMask(bin->rhs());
+        if (_ctx.hasError()) return {};
         if (lm == ~0u || rm == ~0u) return ~0u;
         return lm | rm;
     }
@@ -140,7 +149,9 @@ unsigned CodeGenVisitor::inferExprTypeMaskImpl(Expr *expr) {
     case TO_NULLC: {
         BinExpr *bin = expr->asBinExpr();
         unsigned lm = inferExprTypeMask(bin->lhs());
+        if (_ctx.hasError()) return {};
         unsigned rm = inferExprTypeMask(bin->rhs());
+        if (_ctx.hasError()) return {};
         if (lm == ~0u || rm == ~0u) return ~0u;
         return (lm & ~_RT_NULL) | rm;
     }
@@ -149,7 +160,9 @@ unsigned CodeGenVisitor::inferExprTypeMaskImpl(Expr *expr) {
     case TO_TERNARY: {
         TerExpr *ter = static_cast<TerExpr *>(expr);
         unsigned bm = inferExprTypeMask(ter->b());
+        if (_ctx.hasError()) return {};
         unsigned cm = inferExprTypeMask(ter->c());
+        if (_ctx.hasError()) return {};
         if (bm == ~0u || cm == ~0u) return ~0u;
         // Null-check narrowing: strip _RT_NULL from the appropriate branch
         // to avoid false positives with patterns like `x != null ? x : default`
@@ -171,6 +184,7 @@ unsigned CodeGenVisitor::inferExprTypeMaskImpl(Expr *expr) {
     // Identifiers: look up declared type
     case TO_ID: {
         NameBinding b = lookupName(expr->asId());
+        if (_ctx.hasError()) return {};
         if (b.kind == NameBinding::LOCAL || b.kind == NameBinding::OUTER) {
             if (b.info.init_type_mask != ~0u)
                 return b.info.init_type_mask;
@@ -206,6 +220,7 @@ unsigned CodeGenVisitor::inferExprTypeMaskImpl(Expr *expr) {
             return inferExprTypeMask(call->arguments()[0]);
 
         ResolvedCallee info = resolveCallee(callee);
+        if (_ctx.hasError()) return {};
         // For an async function, the call value is the Future wrapper (an
         // instance), not the resolved type. The resolved type is what
         // `await call(...)` produces; see TO_AWAIT below.
@@ -253,6 +268,7 @@ unsigned CodeGenVisitor::inferExprTypeMaskImpl(Expr *expr) {
         Expr *arg = deparen(static_cast<UnExpr *>(expr)->argument());
         if (arg->op() == TO_CALL) {
             ResolvedCallee info = resolveCallee(arg->asCallExpr()->callee());
+            if (_ctx.hasError()) return {};
             if (info.known && info.isAsync)
                 return info.resultMask;
         }
@@ -298,6 +314,7 @@ CodeGenVisitor::ResolvedCallee CodeGenVisitor::resolveCallee(Expr *callee) {
 
     if (callee->op() == TO_ID) {
         NameBinding b = lookupName(callee->asId());
+        if (_ctx.hasError()) return {};
         if (b.kind == NameBinding::LOCAL || b.kind == NameBinding::OUTER) {
             const SQCompiletimeVarInfo &calleeInfo = b.info;
             // Only a 'let' still holds its initializer value at the call
@@ -364,25 +381,27 @@ bool CodeGenVisitor::checkInferredType(Node *reportNode, Expr *expr, unsigned de
     if ((declaredMask & _RT_INSTANCE) == 0 && call->op() == TO_CALL) {
         Expr *callee = call->asCallExpr()->callee();
         ResolvedCallee info = resolveCallee(callee);
+        if (_ctx.hasError()) return false;
         if (info.known && info.isAsync) {
             const char *fnName = (callee->op() == TO_ID) ? callee->asId()->name() : "the function";
             char declaredBuf[160];
             sq_stringify_type_mask(declaredBuf, sizeof(declaredBuf), declaredMask);
-            _ctx.throwError(reportNode,
+            _ctx.reportError(reportNode,
                 "call to async function returns a Future, not '%s'; did you mean 'await %s(...)'?",
                 declaredBuf, fnName);
-            return false; // unreachable
+            return false;
         }
     }
 
     unsigned inferredMask = inferExprTypeMask(expr);
+    if (_ctx.hasError()) return false;
     if (inferredMask != ~0u && (inferredMask & ~declaredMask) != 0) {
         char inferredBuf[160], declaredBuf[160];
         sq_stringify_type_mask(inferredBuf, sizeof(inferredBuf), inferredMask);
         sq_stringify_type_mask(declaredBuf, sizeof(declaredBuf), declaredMask);
-        _ctx.throwError(reportNode, "expression of type '%s' cannot be assigned to type '%s'",
+        _ctx.reportError(reportNode, "expression of type '%s' cannot be assigned to type '%s'",
                    inferredBuf, declaredBuf);
-        return false; // unreachable
+        return false;
     }
     return inferredMask != ~0u;
 #else

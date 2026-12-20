@@ -52,7 +52,7 @@ public:
     bool generate(RootBlock *root, SQObjectPtr &out);
 
     // What `id` means at the current point of codegen. Changes no state.
-    // Throws a compile error when the own name of the function is also an outer variable or a constant.
+    // Reports a compile error when the own name of the function is also an outer variable or a constant.
     NameBinding lookupName(const Id *id);
 
     SQObjectPtr compileConstFunc(FunctionExpr *funcExpr);
@@ -67,8 +67,8 @@ private:
     bool IsLocalConstant(const SQObject &name, SQObjectPtr &e);
     bool IsGlobalConstant(const SQObject &name, SQObjectPtr &e);
 
-    void ThrowIfUsedBeforeDefinition(const Id *id, const SQCompiletimeVarInfo &varInfo);
-    void ThrowForwardDeclarationWriteError(Expr *lvalue, const SQCompiletimeVarInfo &varInfo);
+    void CheckUseBeforeDefinition(const Id *id, const SQCompiletimeVarInfo &varInfo);
+    void ReportForwardDeclarationWriteError(Expr *lvalue, const SQCompiletimeVarInfo &varInfo);
     void CheckForwardDeclarationsDefined();
 
     void CheckFunctionNameConflict(SQFuncState *fs, Node *n, const SQObject &name, const char *desc);
@@ -102,7 +102,7 @@ private:
 
     bool isConstEvaluable(Expr *expr);
     bool isConstContainerAccess(Expr *expr);
-    // Like ConstGenVisitor, but gives false instead of an error; the own-name clash of lookupName still throws
+    // Like ConstGenVisitor, but gives false instead of an error; the own-name clash of lookupName still reports an error
     bool resolveConstRef(Expr *expr, SQObjectPtr &value);
     bool ResolveFastcallField(Expr *callee, SQInteger nargs, SQObjectPtr &table, SQObjectPtr &native);
 

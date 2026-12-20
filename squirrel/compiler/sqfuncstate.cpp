@@ -77,9 +77,9 @@ SQInteger SQFuncState::GetConstant(const SQObjectPtr &cons, int max_const_no)
             if (max_const_no == MAX_LITERALS)
             {
                 val.Null();
-                _ctx.throwError("internal compiler error: too many literals");
-            } else
-                return -1;
+                _ctx.reportError("internal compiler error: too many literals");
+            }
+            return -1;
         }
         val = _nliterals;
         _table(_literals)->NewSlot(cons,val);
@@ -116,9 +116,11 @@ void SQFuncState::SetInstructionParam(SQInteger pos,SQInteger arg,SQInteger val)
 SQInteger SQFuncState::AllocStackPos()
 {
     SQInteger npos=_vlocals.size();
-    if(npos >= MAX_FUNC_STACKSIZE)
-        _ctx.throwError("too many function stack slots: bytecode supports at most %d slots per function; slot %d cannot be encoded because 0x%02X is reserved",
+    if(npos >= MAX_FUNC_STACKSIZE) {
+        _ctx.reportError("too many function stack slots: bytecode supports at most %d slots per function; slot %d cannot be encoded because 0x%02X is reserved",
             int(MAX_FUNC_STACKSIZE), int(npos), int(MAX_FUNC_STACKSIZE));
+        return -1;
+    }
     _vlocals.push_back(SQLocalVarInfo());
     _vlocals_info.push_back(SQCompiletimeVarInfo{});
     if(_vlocals.size()>((SQUnsignedInteger)_stacksize)) {
@@ -134,6 +136,7 @@ SQInteger SQFuncState::PushTarget(SQInteger n)
         return n;
     }
     n=AllocStackPos();
+    if (n < 0) return -1;
     _targetstack.push_back(n);
     return n;
 }
@@ -209,8 +212,9 @@ SQInteger SQFuncState::PushLocalVariable(const SQObject &name, const SQCompileti
     SQInteger pos=_vlocals.size();
     if(pos >= MAX_FUNC_STACKSIZE) {
         const char *varName = sq_type(name) == OT_STRING ? _stringval(name) : "<anonymous>";
-        _ctx.throwError("too many function stack slots: cannot allocate local '%s' at slot %d; bytecode supports at most %d slots per function",
+        _ctx.reportError("too many function stack slots: cannot allocate local '%s' at slot %d; bytecode supports at most %d slots per function",
             varName, int(pos), int(MAX_FUNC_STACKSIZE));
+        return -1;
     }
     SQLocalVarInfo lvi;
     lvi._name=name;
@@ -292,6 +296,7 @@ bool SQFuncState::FindOuterVariable(const SQObject &name, SQCompiletimeVarInfo &
 void SQFuncState::AddParameter(const SQObject &name, SQUnsignedInteger32 type_mask) // TODO: initializer node
 {
     PushLocalVariable(name, SQCompiletimeVarInfo{VF_PARAM | VF_ASSIGNABLE, type_mask, nullptr});
+    if (_ctx.hasError()) return;
     _parameters.push_back(SQObjectPtr(name));
     _param_type_masks.push_back(type_mask);
 }
@@ -329,6 +334,8 @@ void SQFuncState::DiscardTarget()
 
 void SQFuncState::AddInstruction(SQInstruction &i)
 {
+    // An operand (stack slot or literal) may have failed to allocate.
+    if (_ctx.hasError()) return;
     SQInteger size = _instructions.size();
     if (size > 0 && _optimization && !(lang_features & LF_DISABLE_OPTIMIZER)){ //simple optimizer
 

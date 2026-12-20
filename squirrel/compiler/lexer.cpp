@@ -152,7 +152,7 @@ void SQLexer::LexBlockComment()
               start = _currentcolumn;
               continue;
             case SQUIRREL_EOB:
-              _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "missing \"*/\" in comment");
+              _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "missing \"*/\" in comment");
               return;
             default: NEXT();
         }
@@ -186,9 +186,11 @@ SQInteger SQLexer::LexSingleToken()
 {
     if (_state == LS_TEMPLATE && _expectedToken != TK_TEMPLATE_PREFIX) {
       SQInteger stype = ReadString('"', false, false);
+      if (_ctx.hasError()) return 0;
       if (stype != -1)
         RETURN_TOKEN(stype);
-      _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "error parsing the string");
+      _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "error parsing the string");
+      return 0;
     }
 
     while(CUR_CHAR != SQUIRREL_EOB) {
@@ -210,6 +212,7 @@ SQInteger SQLexer::LexSingleToken()
             case '*':
                 NEXT();
                 LexBlockComment();
+                if (_ctx.hasError()) return 0;
                 continue;
             case '/':
                 LexLineComment();
@@ -266,7 +269,10 @@ SQInteger SQLexer::LexSingleToken()
             NEXT();
             SQInteger stype = ReadDirective();
             if (stype < 0)
-                _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "error parsing directive");
+            {
+                _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "error parsing directive");
+                return 0;
+            }
             RETURN_TOKEN(TK_DIRECTIVE);
             }
         case '$': {
@@ -293,8 +299,12 @@ SQInteger SQLexer::LexSingleToken()
             if (CUR_CHAR == '@') {
                 NEXT();
                 stype = ReadString('"', true);
+                if (_ctx.hasError()) return 0;
                 if (stype != TK_STRING_LITERAL)
-                    _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "error parsing the docstring");
+                {
+                    _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "error parsing the docstring");
+                    return 0;
+                }
                 RETURN_TOKEN(TK_DOCSTRING);
             }
             if (CUR_CHAR != '"') {
@@ -303,8 +313,8 @@ SQInteger SQLexer::LexSingleToken()
             if ((stype = ReadString('"', true)) != -1) {
               RETURN_TOKEN(stype);
             }
-            _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "error parsing the string");
-            break;
+            _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "error parsing the string");
+            return 0;
             }
         case '"':
         case '\'': {
@@ -312,8 +322,8 @@ SQInteger SQLexer::LexSingleToken()
             if((stype=ReadString(CUR_CHAR,false))!=-1){
                 RETURN_TOKEN(stype);
             }
-            _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "error parsing the string");
-            break;
+            _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "error parsing the string");
+            return 0;
             }
         case '{': case '}': case '(': case ')': case '[': case ']':
         case ';': case ',': case '~':
@@ -348,7 +358,8 @@ SQInteger SQLexer::LexSingleToken()
             if (CUR_CHAR != '.'){ RETURN_TOKEN('.') }
             NEXT();
             if (CUR_CHAR != '.'){
-              _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "invalid token '..'");
+              _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "invalid token '..'");
+              return 0;
             }
             NEXT();
             RETURN_TOKEN(TK_VARPARAMS);
@@ -389,6 +400,7 @@ SQInteger SQLexer::LexSingleToken()
         default:{
                 if (sq_isdigit(CUR_CHAR)) {
                     SQInteger ret = ReadNumber();
+                    if (_ctx.hasError()) return 0;
                     RETURN_TOKEN(ret);
                 }
                 else if (sq_isalpha(CUR_CHAR) || CUR_CHAR == '_') {
@@ -398,7 +410,10 @@ SQInteger SQLexer::LexSingleToken()
                 else {
                     SQInteger c = CUR_CHAR;
                     if (iscntrl((int)c))
-                        _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "unexpected character '(control)'");
+                    {
+                        _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "unexpected character '(control)'");
+                        return 0;
+                    }
                     NEXT();
                     RETURN_TOKEN(c);
                 }
@@ -450,7 +465,10 @@ SQInteger SQLexer::ProcessStringHexEscape(char *dest, SQInteger maxdigits)
 {
     NEXT();
     if (!sq_isxdigit(CUR_CHAR))
-        _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "hexadecimal number expected");
+    {
+        _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "hexadecimal number expected");
+        return 0;
+    }
     SQInteger n = 0;
     while (sq_isxdigit(CUR_CHAR) && n < maxdigits) {
         dest[n] = CUR_CHAR;
@@ -465,7 +483,7 @@ SQInteger SQLexer::ReadString(SQInteger ndelim,bool verbatim, bool advance)
 {
     SQInteger t = TK_STRING_LITERAL;
     if (_state == LS_TEMPLATE && ndelim != '\"') {
-        _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "expected string");
+        _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "expected string");
         return -1;
     }
     INIT_TEMP_STRING();
@@ -477,11 +495,14 @@ SQInteger SQLexer::ReadString(SQInteger ndelim,bool verbatim, bool advance)
             SQInteger x = CUR_CHAR;
             switch (x) {
             case SQUIRREL_EOB:
-                _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "unfinished string");
+                _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "unfinished string");
                 return -1;
             case '\n':
                 if(!verbatim)
-                    _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "newline in a constant");
+                {
+                    _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "newline in a constant");
+                    return -1;
+                }
                 APPEND_CHAR(CUR_CHAR); NEXT();
                 nextLine();
                 _currentcolumn = 0;
@@ -497,6 +518,7 @@ SQInteger SQLexer::ReadString(SQInteger ndelim,bool verbatim, bool advance)
                         const SQInteger maxdigits = sizeof(char) * 2;
                         char temp[maxdigits + 1];
                         ProcessStringHexEscape(temp, maxdigits);
+                        if (_ctx.hasError()) return -1;
                         char *stemp;
                         APPEND_CHAR((char)strtoul(temp, &stemp, 16));
                     }
@@ -506,9 +528,13 @@ SQInteger SQLexer::ReadString(SQInteger ndelim,bool verbatim, bool advance)
                         const SQInteger maxdigits = CUR_CHAR == 'u' ? 4 : 8;
                         char temp[8 + 1];
                         ProcessStringHexEscape(temp, maxdigits);
+                        if (_ctx.hasError()) return -1;
                         char *stemp;
                         if (!AddUTF8(strtoul(temp, &stemp, 16)))
-                            _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "invalid unicode escape");
+                        {
+                            _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "invalid unicode escape");
+                            return -1;
+                        }
                     }
                     break;
                     case 't': APPEND_CHAR('\t'); NEXT(); break;
@@ -530,8 +556,8 @@ SQInteger SQLexer::ReadString(SQInteger ndelim,bool verbatim, bool advance)
                         }
                     // fall through -V796
                     default:
-                        _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "unrecognised escape char");
-                    break;
+                        _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "unrecognised escape char");
+                        return -1;
                     }
                 }
                 break;
@@ -568,9 +594,15 @@ loop_exit:
     if(ndelim == '\'') {
         assert(_state != LS_TEMPLATE);
         if(len == 0)
-            _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "empty constant");
+        {
+            _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "empty constant");
+            return -1;
+        }
         if(len > 1)
-            _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "constant too long");
+        {
+            _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "constant too long");
+            return -1;
+        }
         _nvalue = _longstr[0];
         return TK_INTEGER;
     }
@@ -623,7 +655,10 @@ SQInteger SQLexer::ReadNumber()
     INIT_TEMP_STRING();
     NUM_NEXT();
     if(firstchar == '0' && sq_isdigit(CUR_CHAR))
-        _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "leading 0 is not allowed, octal numbers are not supported");
+    {
+        _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "leading 0 is not allowed, octal numbers are not supported");
+        return 0;
+    }
     if(firstchar == '0' && (toupper(CUR_CHAR) == 'X') ) {
         NUM_NEXT();
         type = THEX;
@@ -632,9 +667,15 @@ SQInteger SQLexer::ReadNumber()
             NUM_NEXT();
         }
         if(_longstr.size() > MAX_HEX_DIGITS)
-            _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "too many digits for a hex number");
+        {
+            _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "too many digits for a hex number");
+            return 0;
+        }
         if(_longstr.size() == 0)
-            _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "expected hex digits after '0x'");
+        {
+            _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "expected hex digits after '0x'");
+            return 0;
+        }
     }
     else {
         APPEND_CHAR((char)firstchar);
@@ -643,13 +684,19 @@ SQInteger SQLexer::ReadNumber()
         while (CUR_CHAR == '.' || sq_isalnum(CUR_CHAR)) {
             if(CUR_CHAR == '.') {
                 if(hasDot || hasExp)
-                    _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "malformed number");
+                {
+                    _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "malformed number");
+                    return 0;
+                }
                 hasDot = true;
                 type = TFLOAT;
             }
             else if(isexponent(CUR_CHAR)) {
                 if(hasExp)
-                    _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "malformed number");
+                {
+                    _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "malformed number");
+                    return 0;
+                }
                 hasExp = true;
                 type = TSCIENTIFIC;
                 APPEND_CHAR(CUR_CHAR);
@@ -659,10 +706,16 @@ SQInteger SQLexer::ReadNumber()
                     NEXT();
                 }
                 if(!sq_isdigit(CUR_CHAR))
-                    _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "exponent expected");
+                {
+                    _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "exponent expected");
+                    return 0;
+                }
             }
             if(!sq_isdigit(CUR_CHAR) && !isexponent(CUR_CHAR) && CUR_CHAR != '.')
-                _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "malformed number");
+            {
+                _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "malformed number");
+                return 0;
+            }
 
             APPEND_CHAR(CUR_CHAR);
             NUM_NEXT();
@@ -675,15 +728,17 @@ SQInteger SQLexer::ReadNumber()
 #if SQ_USE_STD_FROM_CHARS
         {
             auto ret = std::from_chars(&_longstr[0], &_longstr[0] + _longstr.size(), _fvalue);
-            if (ret.ec == std::errc::result_out_of_range)
-                _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn,
+            if (ret.ec == std::errc::result_out_of_range) {
+                _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn,
                     _fvalue == 0 ? "float constant underflow" : "float constant overflow");
+                return 0;
+            }
 
             for (const char * c = ret.ptr; c < &_longstr[0] + _longstr.size() - 1; ++c)
                 if (*c != '0')
                 {
-                    _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "malformed number");
-                    break;
+                    _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "malformed number");
+                    return 0;
                 }
         }
 #else
@@ -700,7 +755,10 @@ SQInteger SQLexer::ReadNumber()
                     if (!c || c == 'e' || c == 'E')
                         break;
                     if (c != '.' && c != '0')
-                        _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "float constant underflow");
+                    {
+                        _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "float constant underflow");
+                        return 0;
+                    }
                 }
             }
         }
@@ -709,17 +767,26 @@ SQInteger SQLexer::ReadNumber()
         if(sizeof(_fvalue) == sizeof(float))
         {
             if (_fvalue >= FLT_MAX)
-                _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "float constant overflow");
+            {
+                _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "float constant overflow");
+                return 0;
+            }
         }
         else if(sizeof(_fvalue) == sizeof(double))
         {
             if (_fvalue >= DBL_MAX)
-                _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "float constant overflow");
+            {
+                _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "float constant overflow");
+                return 0;
+            }
         }
         return TK_FLOAT;
     case TINT:
         if(!LexInteger(&_longstr[0],(SQUnsignedInteger *)&_nvalue))
-            _ctx.throwError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "integer constant overflow");
+        {
+            _ctx.reportError(_tokenline, _tokencolumn, _currentcolumn - _tokencolumn, "integer constant overflow");
+            return 0;
+        }
         return TK_INTEGER;
     case THEX:
         LexHexadecimal(&_longstr[0],(SQUnsignedInteger *)&_nvalue);

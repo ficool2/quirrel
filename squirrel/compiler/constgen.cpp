@@ -30,28 +30,28 @@ public:
     ~ConstEvalPosScope() { _state->_constEvalPos = _prev; }
 };
 
-void ConstGenVisitor::throwUnsupported(Node *n, const char *type)
+void ConstGenVisitor::reportUnsupported(Node *n, const char *type)
 {
-    _ctx.throwError(n, "%s is not allowed in constant", type);
+    _ctx.reportError(n, "%s is not allowed in constant", type);
 }
 
-void ConstGenVisitor::throwGeneralError(Node *n, const char *msg)
+void ConstGenVisitor::reportGeneralError(Node *n, const char *msg)
 {
-    _ctx.throwError(n, "%s", msg);
+    _ctx.reportError(n, "%s", msg);
 }
 
-void ConstGenVisitor::throwDuplicateKey(Node *n, const SQObjectPtr &key)
+void ConstGenVisitor::reportDuplicateKey(Node *n, const SQObjectPtr &key)
 {
     SQObjectPtr str;
     bool hasStableText = sq_isstring(key) || !ISREFCOUNTED(sq_type(key));
     const char *keyName = hasStableText && _vm->ToString(key, str) ? _stringval(str) : GetTypeName(key);
-    _ctx.throwError(n, "duplicate key '%s'", keyName);
+    _ctx.reportError(n, "duplicate key '%s'", keyName);
 }
 
-void ConstGenVisitor::throwLookupError(Node *n, const char *what)
+void ConstGenVisitor::reportLookupError(Node *n, const char *what)
 {
     SQObjectPtr err = _vm->_lasterror;
-    _ctx.throwError(n, "%s: %s", what, sq_isstring(err) ? _stringval(err) : "<unknown>");
+    _ctx.reportError(n, "%s: %s", what, sq_isstring(err) ? _stringval(err) : "<unknown>");
 }
 
 void ConstGenVisitor::process(Expr *expr, SQObjectPtr &out)
@@ -59,6 +59,7 @@ void ConstGenVisitor::process(Expr *expr, SQObjectPtr &out)
     assert(sq_type(_result) == OT_NULL);
     ConstEvalPosScope posScope(_fs, expr);
     expr->visit(this);
+    if (_ctx.hasError()) return;
     out = _result;
 }
 
@@ -83,7 +84,8 @@ void ConstGenVisitor::visitLiteralExpr(LiteralExpr *expr)
 
 void ConstGenVisitor::visitArrayExpr(ArrayExpr *expr)
 {
-    SQArray *arr = SQArray::Create(_ss(_vm), 0);
+    SQObjectPtr arrayValue(SQArray::Create(_ss(_vm), 0));
+    SQArray *arr = _array(arrayValue);
     arr->ReserveAtLeast(expr->initializers().size());
 
     for (SQUnsignedInteger i = 0; i < expr->initializers().size(); ++i) {
@@ -92,10 +94,11 @@ void ConstGenVisitor::visitArrayExpr(ArrayExpr *expr)
         if (valExpr->op() == TO_SPREAD) {
             Expr *source = spreadSourceOf(valExpr);
             source->visit(this);
+            if (_ctx.hasError()) return;
             if (sq_type(_result) == OT_NULL)
                 continue;
             if (sq_type(_result) != OT_ARRAY) {
-                _ctx.throwError(source, "only an array can be spread into an array");
+                _ctx.reportError(source, "only an array can be spread into an array");
                 return;
             }
             arr->Extend(_array(_result));
@@ -103,10 +106,11 @@ void ConstGenVisitor::visitArrayExpr(ArrayExpr *expr)
         }
 
         valExpr->visit(this);
+        if (_ctx.hasError()) return;
         arr->Append(_result);
     }
 
-    _result = SQObjectPtr(arr);
+    _result = arrayValue;
     _result._flags = SQOBJ_FLAG_IMMUTABLE;
 
     _call_target.Null();
@@ -114,7 +118,8 @@ void ConstGenVisitor::visitArrayExpr(ArrayExpr *expr)
 
 void ConstGenVisitor::visitTableExpr(TableExpr *tblExpr)
 {
-    SQTable *table = SQTable::Create(_ss(_vm), tblExpr->members().size());
+    SQObjectPtr tableValue(SQTable::Create(_ss(_vm), tblExpr->members().size()));
+    SQTable *table = _table(tableValue);
 
     const auto &members = tblExpr->members();
     SQObjectPtr explicitKeys(SQTable::Create(_ss(_vm), members.size()));
@@ -125,10 +130,11 @@ void ConstGenVisitor::visitTableExpr(TableExpr *tblExpr)
         if (m.isSpread()) {
             Expr *source = spreadSourceOf(m.value);
             source->visit(this);
+            if (_ctx.hasError()) return;
             if (sq_type(_result) == OT_NULL)
                 continue;
             if (sq_type(_result) != OT_TABLE) {
-                _ctx.throwError(source, "only a table can be spread into a constant table");
+                _ctx.reportError(source, "only a table can be spread into a constant table");
                 return;
             }
             SQObjectPtr sourceTable(_result), key, value, iterator;
@@ -143,20 +149,22 @@ void ConstGenVisitor::visitTableExpr(TableExpr *tblExpr)
         }
 
         m.key->visit(this);
+        if (_ctx.hasError()) return;
         SQObjectPtr key(_result);
 
         SQObjectPtr seen;
         if (_table(explicitKeys)->Get(key, seen))
-            throwDuplicateKey(m.key, key);
+            return reportDuplicateKey(m.key, key);
         _table(explicitKeys)->NewSlot(key, SQObjectPtr(true));
 
         m.value->visit(this);
+        if (_ctx.hasError()) return;
         SQObjectPtr value(_result);
 
         table->NewSlot(key, value);
     }
 
-    _result = SQObjectPtr(table);
+    _result = tableValue;
     _result._flags = SQOBJ_FLAG_IMMUTABLE;
 
     _call_target.Null();
@@ -166,10 +174,11 @@ void ConstGenVisitor::visitTableExpr(TableExpr *tblExpr)
 void ConstGenVisitor::visitId(Id *id)
 {
     NameBinding b = _codegen.lookupName(id);
+    if (_ctx.hasError()) return;
     if (b.kind == NameBinding::CONST) {
         _result = b.value;
     } else {
-        _ctx.throwError(id, "Identifier '%s' is not a compile-time constant", id->name());
+        return _ctx.reportError(id, "Identifier '%s' is not a compile-time constant", id->name());
     }
 
     _call_target.Null();
@@ -179,7 +188,7 @@ void ConstGenVisitor::visitId(Id *id)
 void ConstGenVisitor::visitCallExpr(CallExpr *expr)
 {
     if (expr->isNullable()) {
-        throwGeneralError(expr, "Nullable calls are not supported in constant expressions");
+        reportGeneralError(expr, "Nullable calls are not supported in constant expressions");
         return;
     }
 
@@ -187,10 +196,11 @@ void ConstGenVisitor::visitCallExpr(CallExpr *expr)
     funcEval._callee = _codegen.deparen(expr->callee());
 
     expr->callee()->visit(&funcEval);
+    if (_ctx.hasError()) return;
     SQObjectPtr func = funcEval._result;
 
     if (!sq_is_pure_function(&func))
-        throwGeneralError(expr, "Only calls to pure functions are allowed in constant expressions");
+        return reportGeneralError(expr, "Only calls to pure functions are allowed in constant expressions");
 
     sqvector<SQObjectPtr> argValues(_ss(_vm)->_alloc_ctx);
     argValues.reserve(expr->arguments().size());
@@ -200,6 +210,7 @@ void ConstGenVisitor::visitCallExpr(CallExpr *expr)
     for (SQUnsignedInteger i = 0; i < argExprs.size(); ++i) {
         ConstGenVisitor argEval(_vm, _fs, _ctx, _codegen);
         argExprs[i]->visit(&argEval);
+        if (_ctx.hasError()) return;
         argValues.push_back(argEval._result);
     }
 
@@ -213,7 +224,7 @@ void ConstGenVisitor::visitCallExpr(CallExpr *expr)
     }
     if (SQ_FAILED(sq_call(_vm, 1 + argValues.size(), SQTrue, SQTrue))) {
         sq_settop(_vm, prevTop);
-        throwLookupError(expr, "Compile-time call failed");
+        return reportLookupError(expr, "Compile-time call failed");
     }
     _ranCall = true;
 
@@ -231,6 +242,7 @@ void ConstGenVisitor::visitCallExpr(CallExpr *expr)
 void ConstGenVisitor::visitGetFieldExpr(GetFieldExpr *expr)
 {
     expr->visitChildren(this);
+    if (_ctx.hasError()) return;
     SQObjectPtr container(_result);
     _call_target = container;
 
@@ -249,11 +261,11 @@ void ConstGenVisitor::visitGetFieldExpr(GetFieldExpr *expr)
     }
     else if (expr->isNullable()) {
         if (status == SLOT_STATUS_ERROR)
-            throwLookupError(expr, "error in get operation");
+            return reportLookupError(expr, "error in get operation");
         _result.Null();
     }
     else {
-        _ctx.throwError(expr, "Field '%s' not found in constant object", _stringval(slotName));
+        _ctx.reportError(expr, "Field '%s' not found in constant object", _stringval(slotName));
     }
 }
 
@@ -261,9 +273,11 @@ void ConstGenVisitor::visitGetFieldExpr(GetFieldExpr *expr)
 void ConstGenVisitor::visitGetSlotExpr(GetSlotExpr *expr)
 {
     expr->receiver()->visit(this);
+    if (_ctx.hasError()) return;
     SQObjectPtr container(_result);
 
     expr->key()->visit(this);
+    if (_ctx.hasError()) return;
     SQObjectPtr key(_result);
     _call_target = container; // after the key, whose visit clears it
 
@@ -276,7 +290,7 @@ void ConstGenVisitor::visitGetSlotExpr(GetSlotExpr *expr)
     }
     else if (expr->isNullable()) {
         if (status == SLOT_STATUS_ERROR)
-            throwLookupError(expr, "error in get operation");
+            return reportLookupError(expr, "error in get operation");
         _result.Null();
     }
     else {
@@ -284,7 +298,7 @@ void ConstGenVisitor::visitGetSlotExpr(GetSlotExpr *expr)
         if (!_vm->ToString(key, keyAsString))
             keyAsString = _fs->CreateString("<???>", 5);
 
-        _ctx.throwError(expr->key(), "%s slot %s not found in constant object",
+        _ctx.reportError(expr->key(), "%s slot %s not found in constant object",
             IdType2Name(sq_type(key)), _stringval(keyAsString));
     }
 }
@@ -298,35 +312,40 @@ void ConstGenVisitor::visitUnExpr(UnExpr *unary)
     {
     case TO_NEG:
         unary->argument()->visit(this);
+        if (_ctx.hasError()) return;
         if (!_vm->NEG_OP(_result, _result)) {
             SQObjectPtr err = _vm->_lasterror;
-            throwGeneralError(unary->argument(),
+            return reportGeneralError(unary->argument(),
                 sq_isstring(err) ? _stringval(err) : "negation failed");
         }
         break;
     case TO_NOT:
         unary->argument()->visit(this);
+        if (_ctx.hasError()) return;
         _result = SQObjectPtr(_vm->IsFalse(_result));
         break;
     case TO_BNOT:
         unary->argument()->visit(this);
+        if (_ctx.hasError()) return;
         if(sq_type(_result) != OT_INTEGER)
-            throwGeneralError(unary->argument(), "attempt to perform a bitwise op on a non-integer");
+            return reportGeneralError(unary->argument(), "attempt to perform a bitwise op on a non-integer");
 
         _result = SQObjectPtr(~(_integer(_result)));
         break;
     case TO_TYPEOF:
         unary->argument()->visit(this);
+        if (_ctx.hasError()) return;
         if (!_vm->TypeOf(_result, _result))
-            throwGeneralError(unary->argument(), "typeof call failed");
+            return reportGeneralError(unary->argument(), "typeof call failed");
         break;
     case TO_INLINE_CONST:
     case TO_PAREN:
         // bypass
         unary->argument()->visit(this);
+        if (_ctx.hasError()) return;
         break;
     default:
-        throwUnsupported(unary, "this unary expression");
+        return reportUnsupported(unary, "this unary expression");
     }
 }
 
@@ -336,9 +355,9 @@ void ConstGenVisitor::visitBinExpr(BinExpr *expr)
 
     switch (expr->op()) {
         case TO_NEWSLOT:
-            throwUnsupported(expr, "new slot expression");
+            return reportUnsupported(expr, "new slot expression");
         case TO_ASSIGN:
-            throwUnsupported(expr, "assignment expression");
+            return reportUnsupported(expr, "assignment expression");
         case TO_PLUSEQ:
         case TO_MINUSEQ:
         case TO_MULEQ:
@@ -350,15 +369,17 @@ void ConstGenVisitor::visitBinExpr(BinExpr *expr)
         case TO_SHLEQ:
         case TO_SHREQ:
         case TO_USHREQ:
-            throwUnsupported(expr, "compound arithmetic expression");
+            return reportUnsupported(expr, "compound arithmetic expression");
         default:
             break;
     }
 
     expr->lhs()->visit(this);
+    if (_ctx.hasError()) return;
     SQObjectPtr lhs(_result);
 
     expr->rhs()->visit(this);
+    if (_ctx.hasError()) return;
     SQObjectPtr rhs(_result);
 
     bool ok = true;
@@ -435,12 +456,12 @@ void ConstGenVisitor::visitBinExpr(BinExpr *expr)
             SQInteger status = _vm->GetImpl(rhs, lhs, tmpVal, GET_FLAG_DO_NOT_RAISE_ERROR | GET_FLAG_NO_TYPE_METHODS);
             _result = SQObjectPtr(status == SLOT_STATUS_OK);
             if (status == SLOT_STATUS_ERROR)
-                throwLookupError(expr, "Error while applying 'in' operator");
+                return reportLookupError(expr, "Error while applying 'in' operator");
             break;
         }
         case TO_INSTANCEOF: {
             if (sq_type(rhs) != OT_CLASS)
-                throwGeneralError(expr->rhs(), "checking instance with non-class");
+                return reportGeneralError(expr->rhs(), "checking instance with non-class");
             _result = SQObjectPtr(SQVM::IsInstanceOf(lhs, _class(rhs)));
             break;
         }
@@ -451,7 +472,7 @@ void ConstGenVisitor::visitBinExpr(BinExpr *expr)
 
     if (!ok) {
         SQObjectPtr err = _vm->_lasterror;
-        throwGeneralError(expr, sq_isstring(err) ? _stringval(err) : "internal error in binary operation");
+        reportGeneralError(expr, sq_isstring(err) ? _stringval(err) : "internal error in binary operation");
     }
 }
 
@@ -461,6 +482,7 @@ void ConstGenVisitor::visitTerExpr(TerExpr *expr)
     _call_target.Null();
 
     expr->a()->visit(this);
+    if (_ctx.hasError()) return;
     Expr *resBranch = SQVM::IsFalse(_result) ? expr->c() : expr->b();
     resBranch->visit(this);
 }

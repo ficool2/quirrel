@@ -329,7 +329,10 @@ void SQCompilationContext::reportDiagnostic(enum DiagnosticsId diagId, int32_t l
   va_end(vargs);
 }
 
-void SQCompilationContext::vthrowError(int32_t line, int32_t pos, int32_t width, const char *fmt, va_list vargs) {
+void SQCompilationContext::vreportError(int32_t line, int32_t pos, int32_t width, const char *fmt, va_list vargs) {
+  if (_hasError) return;
+  _hasError = true;
+
   std::string message;
   message.append("ERROR: ");
 
@@ -340,28 +343,27 @@ void SQCompilationContext::vthrowError(int32_t line, int32_t pos, int32_t width,
   emitDiagnostic(message.c_str(), line, pos, width, -1, "", SEV_ERROR);
 
   _vm->_lasterror = SQString::Create(_ss(_vm), message.c_str(), message.length());
-  throw CompilerError();
 }
 
-void SQCompilationContext::throwError(int32_t line, int32_t pos, int32_t width, const char *fmt, ...) {
+void SQCompilationContext::reportError(int32_t line, int32_t pos, int32_t width, const char *fmt, ...) {
   va_list vargs;
   va_start(vargs, fmt);
-  vthrowError(line, pos, width, fmt, vargs);
-  va_end(vargs); // unreachable; vthrowError throws
+  vreportError(line, pos, width, fmt, vargs);
+  va_end(vargs);
 }
 
-void SQCompilationContext::throwError(const char *fmt, ...) {
+void SQCompilationContext::reportError(const char *fmt, ...) {
   va_list vargs;
   va_start(vargs, fmt);
-  vthrowError(-1, -1, 0, fmt, vargs);
-  va_end(vargs); // unreachable; vthrowError throws
+  vreportError(-1, -1, 0, fmt, vargs);
+  va_end(vargs);
 }
 
-void SQCompilationContext::throwError(const Node *n, const char *fmt, ...) {
+void SQCompilationContext::reportError(const Node *n, const char *fmt, ...) {
   va_list vargs;
   va_start(vargs, fmt);
-  vthrowError(n->lineStart(), n->columnStart(), n->textWidth(), fmt, vargs);
-  va_end(vargs); // unreachable; vthrowError throws
+  vreportError(n->lineStart(), n->columnStart(), n->textWidth(), fmt, vargs);
+  va_end(vargs);
 }
 
 void SQCompilationContext::reportDiagnostic(enum DiagnosticsId diagId, const Node *n, ...) {

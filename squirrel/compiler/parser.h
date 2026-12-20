@@ -60,20 +60,20 @@ public:
     SQCompilationContext &_ctx;
 
     void reportDiagnostic(int32_t id, ...);
-    void throwError(const char *fmt, ...);
+    void reportError(const char *fmt, ...);
 
     uint32_t _depth;
 
     SQParser(SQVM *v, const char *sourceText, size_t sourceTextSize, const char* sourcename, Arena *astArena, SQCompilationContext &ctx, Comments *comments);
 
     bool ProcessPosDirective();
-    void Lex();
+    [[nodiscard]] bool Lex();
 
     void checkBraceIndentationStyle();
 
-    void Consume(SQInteger tok) {
+    [[nodiscard]] bool Consume(SQInteger tok) {
         assert(tok == _token);
-        Lex();
+        return Lex();
     }
 
     Expr*   Expect(SQInteger tok);
@@ -81,7 +81,7 @@ public:
         return ((_lex._prevtoken == '\n') || (_token == SQUIRREL_EOB) || (_token == '}') || (_token == ';'))
             || (_token == TK_DIRECTIVE);
     }
-    void    OptionalSemicolon();
+    [[nodiscard]] bool OptionalSemicolon();
 
     RootBlock*  parse();
     void        parseModuleHeader(RootBlock *root);

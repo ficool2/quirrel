@@ -132,8 +132,6 @@ namespace SQCompilation {
 
 class Node;
 
-struct CompilerError {}; // Exception to throw
-
 enum DiagnosticsId {
 #define DEF_DIAGNOSTIC(id, _, __, ___, _____, ______) DI_##id
   DIAGNOSTICS,
@@ -207,10 +205,12 @@ public:
   void reportDiagnostic(enum DiagnosticsId diag, int32_t line, int32_t pos, int32_t width, ...);
   void reportDiagnostic(enum DiagnosticsId diag, const Node *n, ...);
 
-  void vthrowError(int32_t line, int32_t pos, int32_t width, const char *fmt, va_list args);
-  void throwError(int32_t line, int32_t pos, int32_t width, const char *fmt, ...);
-  void throwError(const Node *n, const char *fmt, ...);
-  void throwError(const char *fmt, ...);
+  // A failed pass stops at the first error. Warnings leave this flag clear.
+  bool hasError() const { return _hasError; }
+  void vreportError(int32_t line, int32_t pos, int32_t width, const char *fmt, va_list args);
+  void reportError(int32_t line, int32_t pos, int32_t width, const char *fmt, ...);
+  void reportError(const Node *n, const char *fmt, ...);
+  void reportError(const char *fmt, ...);
 
   bool isDisabled(enum DiagnosticsId id, int line, int pos);
   bool isRequireDisabled(int line, int col);
@@ -230,7 +230,7 @@ private:
   void buildLineMap();
   bool isBlankLine(const char *l);
   void buildSourceWindow(int32_t line, int32_t pos, int32_t width, std::string &extraInfo);
-  // Common emit path shared by warnings/hints (vreportDiagnostic) and errors (vthrowError):
+  // Common emit path shared by warnings/hints (vreportDiagnostic) and errors (vreportError):
   // builds source window and invokes the diag/error handlers. Caller has already formatted msg.
   void emitDiagnostic(const char *msg, int32_t line, int32_t pos, int32_t width,
                       int32_t intId, const char *textId, SQMessageSeverity severity);
@@ -245,6 +245,7 @@ private:
   Arena *_arena;
 
   bool _raiseError;
+  bool _hasError = false;
 
   sqvector<int> _linemap;
   const Comments *_comments;

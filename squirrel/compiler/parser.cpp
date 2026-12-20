@@ -41,7 +41,7 @@ struct NestingChecker {
 
     void inc() {
         if (_p->_depth > _max_depth) {
-            _p->throwError("AST too big. Consider simplifying it");
+            _p->reportError("AST too big. Consider simplifying it");
         }
         _p->_depth += 1;
         _depth += 1;
@@ -76,14 +76,14 @@ void SQParser::reportDiagnostic(int32_t id, ...) {
 }
 
 
-void SQParser::throwError(const char *fmt, ...) {
+void SQParser::reportError(const char *fmt, ...) {
     va_list vargs;
     va_start(vargs, fmt);
 
     SourceSpan span = _lex.tokenSpan();
-    _ctx.vthrowError(span.start.line, span.start.column, span.textWidth(), fmt, vargs);
+    _ctx.vreportError(span.start.line, span.start.column, span.textWidth(), fmt, vargs);
 
-    va_end(vargs); // unreachable; vthrowError throws
+    va_end(vargs);
 }
 
 
@@ -94,17 +94,21 @@ bool SQParser::ProcessPosDirective()
         return false;
 
     sval += 4;
-    if (!sq_isdigit(*sval))
-        throwError("expected line number after #pos:");
+    if (!sq_isdigit(*sval)) {
+        reportError("expected line number after #pos:");
+        return false;
+    }
     char * next = NULL;
     _lex._currentline = scstrtol(sval, &next, 10);
     if (!next || *next != ':') {
-        throwError("expected ':'");
+        reportError("expected ':'");
         return false;
     }
     next++;
-    if (!sq_isdigit(*next))
-        throwError("expected column number after #pos:<line>:");
+    if (!sq_isdigit(*next)) {
+        reportError("expected column number after #pos:<line>:");
+        return false;
+    }
     _lex._currentcolumn = scstrtol(next, NULL, 10);
     return true;
 }
@@ -153,7 +157,7 @@ Statement* SQParser::parseDirectiveStatement()
     }
 
     if (pragmaDesc == nullptr) {
-      throwError("unsupported directive '%s'", sval);
+      reportError("unsupported directive '%s'", sval);
       return nullptr;
     }
 
@@ -169,7 +173,7 @@ Statement* SQParser::parseDirectiveStatement()
     if (applyToDefault)
         _ss(_vm)->defaultLangFeatures = (_ss(_vm)->defaultLangFeatures | setFlags) & ~clearFlags;
 
-    Lex();
+    if (!Lex()) return nullptr;
     return d;
 }
 
@@ -179,16 +183,20 @@ void SQParser::checkBraceIndentationStyle()
     reportDiagnostic(DiagnosticsId::DI_EGYPT_BRACES);
 }
 
-void SQParser::Lex()
+bool SQParser::Lex()
 {
     _prevTokEnd = _lex.currentPos();
     _token = _lex.Lex();
+    if (_ctx.hasError()) return false;
 
     while (_token == TK_DIRECTIVE)
     {
         bool endOfLine = (_lex._prevtoken == '\n');
-        if (ProcessPosDirective()) {
+        bool handled = ProcessPosDirective();
+        if (_ctx.hasError()) return false;
+        if (handled) {
             _token = _lex.Lex();
+            if (_ctx.hasError()) return false;
             if (endOfLine)
                 _lex._prevtoken = '\n';
         } else
@@ -203,6 +211,7 @@ void SQParser::Lex()
       _token = TK_IDENTIFIER;
       _lex.SetStringValue();
     }
+    return true;
 }
 
 
@@ -228,11 +237,13 @@ Expr* SQParser::Expect(SQInteger tok)
             default:
                 etypename = _lex.Tok2Str(tok);
             }
-            throwError("expected '%s'", etypename);
+            reportError("expected '%s'", etypename);
+            return nullptr;
         }
         else {
             char s[2] = {(char)tok, 0};
-            throwError("expected '%s'", s);
+            reportError("expected '%s'", s);
+            return nullptr;
         }
     }
     Expr *ret = NULL;
@@ -251,38 +262,39 @@ Expr* SQParser::Expect(SQInteger tok)
         ret = newNode<LiteralExpr>(_lex.tokenSpan(), _lex._fvalue);
         break;
     }
-    Lex();
+    if (!Lex()) return nullptr;
     return ret;
 }
 
 
-void SQParser::OptionalSemicolon()
+bool SQParser::OptionalSemicolon()
 {
-    if(_token == ';') { Lex(); return; }
-    if(!IsEndOfStatement()) {
-        throwError("end of statement expected (; or lf)");
-    }
+    if (_token == ';') return Lex();
+    if (IsEndOfStatement()) return true;
+    reportError("end of statement expected (; or lf)");
+    return false;
 }
 
 
 RootBlock* SQParser::parse()
 {
-    try {
-        Lex();
-        SourceLoc start = _lex.tokenStart();
-        RootBlock *rootBlock = newNode<RootBlock>(arena(), start);
-        parseModuleHeader(rootBlock);
-        while(_token > 0){
-            rootBlock->addStatement(parseStatement());
-            if(_lex._prevtoken != '}' && _lex._prevtoken != ';') OptionalSemicolon();
+    if (!Lex()) return nullptr;
+    SourceLoc start = _lex.tokenStart();
+    RootBlock *rootBlock = newNode<RootBlock>(arena(), start);
+    parseModuleHeader(rootBlock);
+    if (_ctx.hasError()) return nullptr;
+    while(_token > 0){
+        auto *statement = parseStatement();
+        if (_ctx.hasError()) return nullptr;
+        rootBlock->addStatement(statement);
+        if(_lex._prevtoken != '}' && _lex._prevtoken != ';') {
+            if (!OptionalSemicolon()) return nullptr;
         }
-        appendExportReturn(rootBlock);
-        rootBlock->setSpanEnd(_lex.currentPos());
-        return rootBlock;
     }
-    catch (SQCompilation::CompilerError &) {
-        return NULL;
-    }
+    appendExportReturn(rootBlock);
+    if (_ctx.hasError()) return nullptr;
+    rootBlock->setSpanEnd(_lex.currentPos());
+    return rootBlock;
 }
 
 
@@ -292,16 +304,21 @@ void SQParser::parseModuleHeader(RootBlock *root)
 {
     if (_token == TK_DOCSTRING) {
         onDocString(_lex._svalue);
-        Lex();
-        OptionalSemicolon();
+        if (_ctx.hasError()) return;
+        if (!Lex()) return;
+        if (!OptionalSemicolon()) return;
     }
     while (_token == TK_DIRECTIVE) {
-        root->addStatement(parseDirectiveStatement());
-        OptionalSemicolon();
+        auto *statement = parseDirectiveStatement();
+        if (_ctx.hasError()) return;
+        root->addStatement(statement);
+        if (!OptionalSemicolon()) return;
     }
     while (_token == TK_IDENTIFIER && canStartImport(_lex._svalue)) {
-        root->addStatement(parseImportStatement());
-        OptionalSemicolon();
+        auto *statement = parseImportStatement();
+        if (_ctx.hasError()) return;
+        root->addStatement(statement);
+        if (!OptionalSemicolon()) return;
     }
 }
 
@@ -316,11 +333,15 @@ bool SQParser::isImportOutsideHeader(const Expr *e) const
 Block* SQParser::parseStatements(SourceLoc start)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Block *result = newNode<Block>(arena(), start);
     while(_token != '}' && _token != TK_DEFAULT && _token != TK_CASE) {
         Statement *stmt = parseStatement();
+        if (_ctx.hasError()) return nullptr;
         result->addStatement(stmt);
-        if(_lex._prevtoken != '}' && _lex._prevtoken != ';') OptionalSemicolon();
+        if(_lex._prevtoken != '}' && _lex._prevtoken != ';') {
+            if (!OptionalSemicolon()) return nullptr;
+        }
     }
     result->setSpanEnd(result->statements().empty() ? start : _prevTokEnd);
     return result;
@@ -330,9 +351,9 @@ Block* SQParser::parseStatements(SourceLoc start)
 void SQParser::onDocString(const char *doc_string)
 {
     if (_docObjectStack.back() == nullptr)
-        throwError("table docstrings are not supported");
+        return reportError("table docstrings are not supported");
     if (_docObjectStack.back()->getDocString() != nullptr)
-        throwError("multiple docstrings in a single block");
+        reportError("multiple docstrings in a single block");
     else {
         SQString *docStringCopy = SQString::Create(_ss(_vm), doc_string);
         if (docStringCopy)
@@ -344,42 +365,46 @@ void SQParser::onDocString(const char *doc_string)
 Statement* SQParser::parseStatement(bool closeframe)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Statement *result = NULL;
 
     switch(_token) {
     case ';':
         result = newNode<EmptyStatement>(_lex.tokenSpan());
-        Lex();
+        if (!Lex()) return nullptr;
         break;
     case TK_DOCSTRING: {
         SourceSpan span = _lex.tokenSpan();
         onDocString(_lex._svalue);
+        if (_ctx.hasError()) return nullptr;
         result = newNode<EmptyStatement>(span);
-        Lex();
+        if (!Lex()) return nullptr;
         break;
     }
     case TK_DIRECTIVE:
-        throwError("directives must be at the top of the file, before imports");
-        break;
-    case TK_IF:     result = parseIfStatement();          break;
-    case TK_WHILE:  result = parseWhileStatement();       break;
-    case TK_DO:     result = parseDoWhileStatement();     break;
-    case TK_FOR:    result = parseForStatement();         break;
-    case TK_FOREACH:result = parseForEachStatement();     break;
-    case TK_SWITCH: result = parseSwitchStatement();      break;
+        reportError("directives must be at the top of the file, before imports");
+        return nullptr;
+    case TK_IF:     return parseIfStatement();
+    case TK_WHILE:  return parseWhileStatement();
+    case TK_DO:     return parseDoWhileStatement();
+    case TK_FOR:    return parseForStatement();
+    case TK_FOREACH:return parseForEachStatement();
+    case TK_SWITCH: return parseSwitchStatement();
     case TK_LOCAL:
     case TK_LET:
         result = parseLocalDeclStatement();
+        if (_ctx.hasError()) return nullptr;
         break;
     case TK_RETURN:
     case TK_YIELD: {
         bool isReturn = (_token == TK_RETURN);
         SourceSpan keywordSpan = _lex.tokenSpan();
-        Lex();
+        if (!Lex()) return nullptr;
 
         Expr *arg = NULL;
         if(!IsEndOfStatement()) {
             arg = Expression(SQE_RVALUE);
+            if (_ctx.hasError()) return nullptr;
         }
 
         if (isReturn) {
@@ -393,78 +418,100 @@ Statement* SQParser::parseStatement(bool closeframe)
     }
     case TK_BREAK: {
         SourceSpan span = _lex.tokenSpan();
-        Lex();
+        if (!Lex()) return nullptr;
         return newNode<BreakStatement>(span, nullptr);
     }
     case TK_CONTINUE: {
         SourceSpan span = _lex.tokenSpan();
-        Lex();
+        if (!Lex()) return nullptr;
         return newNode<ContinueStatement>(span, nullptr);
     }
     case TK_FUNCTION: {
         SourceLoc funcStart = _lex.tokenStart();
         result = parseLocalFunctionExprStmt(false, funcStart);
+        if (_ctx.hasError()) return nullptr;
         break;
     }
     case TK_ASYNC: {
         SourceLoc asyncStart = _lex.tokenStart();
-        Lex();
+        if (!Lex()) return nullptr;
         if (_token != TK_FUNCTION) {
-            throwError("expected function");
+            reportError("expected function");
+            return nullptr;
         }
         result = parseLocalFunctionExprStmt(false, asyncStart, /*isAsync=*/true);
+        if (_ctx.hasError()) return nullptr;
         break;
     }
     case TK_CLASS: {
         SourceLoc classStart = _lex.tokenStart();
         result = parseLocalClassExprStmt(false, classStart);
+        if (_ctx.hasError()) return nullptr;
         break;
     }
     case TK_ENUM:
         result = parseEnumStatement(false);
+        if (_ctx.hasError()) return nullptr;
         break;
     case '{':
     {
         SourceLoc blockStart = _lex.tokenStart();
-        Lex();
+        if (!Lex()) return nullptr;
         Block *block = parseStatements(blockStart);
+        if (_ctx.hasError()) return nullptr;
         block->setSpanEnd(_lex.currentPos());
         Expect('}');
+        if (_ctx.hasError()) return nullptr;
         result = block;
         break;
     }
     case TK_TRY:
         result = parseTryCatchStatement();
+        if (_ctx.hasError()) return nullptr;
         break;
     case TK_THROW: {
         SourceSpan keywordSpan = _lex.tokenSpan();
-        Lex();
+        if (!Lex()) return nullptr;
         Expr *e = Expression(SQE_RVALUE);
+        if (_ctx.hasError()) return nullptr;
         return newNode<ThrowStatement>(keywordSpan, e);
     }
     case TK_CONST:
         result = parseConstStatement(false);
+        if (_ctx.hasError()) return nullptr;
         break;
     case TK_GLOBAL: {
         SourceLoc globalStart = _lex.tokenStart();
-        Lex();
-        if (_token == TK_CONST)
+        if (!Lex()) return nullptr;
+        if (_token == TK_CONST) {
             result = parseConstStatement(true, globalStart);
+            if (_ctx.hasError()) return nullptr;
+        }
         else if (_token == TK_ENUM)
+        {
             result = parseEnumStatement(true, globalStart);
+            if (_ctx.hasError()) return nullptr;
+        }
         else
-            throwError("global can be applied to const and enum only");
+        {
+            reportError("global can be applied to const and enum only");
+            return nullptr;
+        }
         break;
     }
     default: {
         // Check for contextual 'export' keyword
         if (_depth == 1 && _token == TK_IDENTIFIER && strcmp(_lex._svalue, "export") == 0) {
             result = parseExportStatement();
+            if (_ctx.hasError()) return nullptr;
             break;
         }
         Expr *e = Expression(SQE_REGULAR);
-        if (isImportOutsideHeader(e))
-            _ctx.throwError(e, "import statements must be at the top of the file, after directives");
+        if (_ctx.hasError()) return nullptr;
+        if (isImportOutsideHeader(e)) {
+            _ctx.reportError(e, "import statements must be at the top of the file, after directives");
+            return nullptr;
+        }
         return newNode<ExprStatement>(e);
       }
     }
@@ -478,14 +525,18 @@ Statement* SQParser::parseStatement(bool closeframe)
 Expr* SQParser::parseCommaExpr(SQExpressionContext expression_context)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr *expr = Expression(expression_context);
+    if (_ctx.hasError()) return nullptr;
 
     if (_token == ',') {
         ArenaVector<Expr *> exprs(arena());
         exprs.push_back(expr);
         while (_token == ',') {
-            Lex();
-            exprs.push_back(Expression(expression_context));
+            if (!Lex()) return nullptr;
+            auto *value = Expression(expression_context);
+            if (_ctx.hasError()) return nullptr;
+            exprs.push_back(value);
         }
         expr = newNode<CommaExpr>(arena(), std::move(exprs));
     }
@@ -500,18 +551,22 @@ Expr* SQParser::parseSpreadOrExpression(SQExpressionContext expression_context)
         return Expression(expression_context);
 
     SourceLoc spreadStart = _lex.tokenStart();
-    Lex();
-    return newNode<UnExpr>(TO_SPREAD, spreadStart, Expression(expression_context));
+    if (!Lex()) return nullptr;
+    Expr *source = Expression(expression_context);
+    if (_ctx.hasError()) return nullptr;
+    return newNode<UnExpr>(TO_SPREAD, spreadStart, source);
 }
 
 
 Expr* SQParser::Expression(SQExpressionContext expression_context)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     SQExpressionContext saved_expression_context = _expression_context;
     _expression_context = expression_context;
 
     Expr *expr = LogicalNullCoalesceExp();
+    if (_ctx.hasError()) return nullptr;
 
     switch(_token)  {
     case '=':
@@ -528,8 +583,9 @@ Expr* SQParser::Expression(SQExpressionContext expression_context)
     case TK_SHIFTREQ:
     case TK_USHIFTREQ: {
         SQInteger op = _token;
-        Lex();
+        if (!Lex()) return nullptr;
         Expr *e2 = Expression(SQE_RVALUE);
+        if (_ctx.hasError()) return nullptr;
 
         switch (op) {
         case TK_NEWSLOT:
@@ -539,23 +595,23 @@ Expr* SQParser::Expression(SQExpressionContext expression_context)
             switch (expression_context)
             {
             case SQE_IF:
-                throwError("'=' inside 'if' is forbidden");
-                break;
+                reportError("'=' inside 'if' is forbidden");
+                return nullptr;
             case SQE_LOOP_CONDITION:
-                throwError("'=' inside 'loop condition' is forbidden");
-                break;
+                reportError("'=' inside 'loop condition' is forbidden");
+                return nullptr;
             case SQE_SWITCH:
-                throwError("'=' inside 'switch' is forbidden");
-                break;
+                reportError("'=' inside 'switch' is forbidden");
+                return nullptr;
             case SQE_FUNCTION_ARG:
-                throwError("'=' inside 'function argument' is forbidden");
-                break;
+                reportError("'=' inside 'function argument' is forbidden");
+                return nullptr;
             case SQE_RVALUE:
-                throwError("'=' inside 'expression' is forbidden");
-                break;
+                reportError("'=' inside 'expression' is forbidden");
+                return nullptr;
             case SQE_ARRAY_ELEM:
-                throwError("'=' inside 'array element' is forbidden");
-                break;
+                reportError("'=' inside 'array element' is forbidden");
+                return nullptr;
             case SQE_REGULAR:
                 break;
             }
@@ -576,13 +632,16 @@ Expr* SQParser::Expression(SQExpressionContext expression_context)
     }
     break;
     case '?': {
-        Consume('?');
+        if (!Consume('?')) return nullptr;
 
         Expr *ifTrue = Expression(SQE_RVALUE);
+        if (_ctx.hasError()) return nullptr;
 
         Expect(':');
+        if (_ctx.hasError()) return nullptr;
 
         Expr *ifFalse = Expression(SQE_RVALUE);
+        if (_ctx.hasError()) return nullptr;
 
         expr = newNode<TerExpr>(expr, ifTrue, ifFalse);
     }
@@ -600,7 +659,7 @@ template<typename T> Expr* SQParser::BIN_EXP(T f, enum TreeOp top, Expr *lhs)
     SQInteger prevTok = _lex._prevtoken, tok = _token;
     unsigned prevFlags = _lex._prevflags;
 
-    Lex();
+    if (!Lex()) return nullptr;
 
     checkSuspiciousUnaryOp(prevTok, tok, prevFlags);
 
@@ -608,6 +667,7 @@ template<typename T> Expr* SQParser::BIN_EXP(T f, enum TreeOp top, Expr *lhs)
     _expression_context = SQE_RVALUE;
 
     Expr *rhs = (this->*f)();
+    if (_ctx.hasError()) return nullptr;
 
     _expression_context = old;
 
@@ -618,13 +678,17 @@ template<typename T> Expr* SQParser::BIN_EXP(T f, enum TreeOp top, Expr *lhs)
 Expr* SQParser::LogicalNullCoalesceExp()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr *lhs = LogicalOrExp();
+    if (_ctx.hasError()) return nullptr;
     for (;;) {
         nc.inc();
+        if (_ctx.hasError()) return nullptr;
         if (_token == TK_NULLCOALESCE) {
-            Lex();
+            if (!Lex()) return nullptr;
 
             Expr *rhs = LogicalNullCoalesceExp();
+            if (_ctx.hasError()) return nullptr;
             lhs = newNode<BinExpr>(TO_NULLC, lhs, rhs);
         }
         else return lhs;
@@ -635,13 +699,17 @@ Expr* SQParser::LogicalNullCoalesceExp()
 Expr* SQParser::LogicalOrExp()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr *lhs = LogicalAndExp();
+    if (_ctx.hasError()) return nullptr;
     for (;;) {
         nc.inc();
+        if (_ctx.hasError()) return nullptr;
         if (_token == TK_OR) {
-            Lex();
+            if (!Lex()) return nullptr;
 
             Expr *rhs = LogicalOrExp();
+            if (_ctx.hasError()) return nullptr;
             lhs = newNode<BinExpr>(TO_OROR, lhs, rhs);
         }
         else return lhs;
@@ -651,14 +719,18 @@ Expr* SQParser::LogicalOrExp()
 Expr* SQParser::LogicalAndExp()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr *lhs = BitwiseOrExp();
+    if (_ctx.hasError()) return nullptr;
     for (;;) {
         nc.inc();
+        if (_ctx.hasError()) return nullptr;
         switch (_token) {
         case TK_AND: {
-            Lex();
+            if (!Lex()) return nullptr;
 
             Expr *rhs = LogicalAndExp();
+            if (_ctx.hasError()) return nullptr;
             lhs = newNode<BinExpr>(TO_ANDAND, lhs, rhs);
         }
         default:
@@ -670,9 +742,12 @@ Expr* SQParser::LogicalAndExp()
 Expr* SQParser::BitwiseOrExp()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr *lhs = BitwiseXorExp();
+    if (_ctx.hasError()) return nullptr;
     for (;;) {
         nc.inc();
+        if (_ctx.hasError()) return nullptr;
         if (_token == '|') {
             return BIN_EXP(&SQParser::BitwiseOrExp, TO_OR, lhs);
         }
@@ -683,11 +758,15 @@ Expr* SQParser::BitwiseOrExp()
 Expr* SQParser::BitwiseXorExp()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr * lhs = BitwiseAndExp();
+    if (_ctx.hasError()) return nullptr;
     for (;;) {
         nc.inc();
+        if (_ctx.hasError()) return nullptr;
         if (_token == '^') {
             lhs = BIN_EXP(&SQParser::BitwiseAndExp, TO_XOR, lhs);
+            if (_ctx.hasError()) return nullptr;
         }
         else return lhs;
     }
@@ -696,11 +775,15 @@ Expr* SQParser::BitwiseXorExp()
 Expr* SQParser::BitwiseAndExp()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr *lhs = EqExp();
+    if (_ctx.hasError()) return nullptr;
     for (;;) {
         nc.inc();
+        if (_ctx.hasError()) return nullptr;
         if (_token == '&') {
             lhs = BIN_EXP(&SQParser::EqExp, TO_AND, lhs);
+            if (_ctx.hasError()) return nullptr;
         }
         else return lhs;
     }
@@ -709,24 +792,31 @@ Expr* SQParser::BitwiseAndExp()
 Expr* SQParser::EqExp()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr *lhs = CompExp();
+    if (_ctx.hasError()) return nullptr;
     for (;;) {
         nc.inc();
+        if (_ctx.hasError()) return nullptr;
         switch (_token) {
         case TK_EQ: lhs = BIN_EXP(&SQParser::CompExp, TO_EQ, lhs); break;
         case TK_NE: lhs = BIN_EXP(&SQParser::CompExp, TO_NE, lhs); break;
         case TK_3WAYSCMP: lhs = BIN_EXP(&SQParser::CompExp, TO_3CMP, lhs); break;
         default: return lhs;
         }
+        if (_ctx.hasError()) return nullptr;
     }
 }
 
 Expr* SQParser::CompExp()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr *lhs = ShiftExp();
+    if (_ctx.hasError()) return nullptr;
     for (;;) {
         nc.inc();
+        if (_ctx.hasError()) return nullptr;
         switch (_token) {
         case '>': lhs = BIN_EXP(&SQParser::ShiftExp, TO_GT, lhs); break;
         case '<': lhs = BIN_EXP(&SQParser::ShiftExp, TO_LT, lhs); break;
@@ -735,31 +825,40 @@ Expr* SQParser::CompExp()
         case TK_IN: lhs = BIN_EXP(&SQParser::ShiftExp, TO_IN, lhs); break;
         case TK_INSTANCEOF: lhs = BIN_EXP(&SQParser::ShiftExp, TO_INSTANCEOF, lhs); break;
         case TK_NOT: {
-            Lex();
+            if (!Lex()) return nullptr;
             if (_token == TK_IN) {
                 lhs = BIN_EXP(&SQParser::ShiftExp, TO_IN, lhs);
+                if (_ctx.hasError()) return nullptr;
                 lhs = newNode<UnExpr>(TO_NOT, lhs->sourceSpan().start, lhs);
             }
             else
-                throwError("expected 'in'");
+            {
+                reportError("expected 'in'");
+                return nullptr;
+            }
         }
         default: return lhs;
         }
+        if (_ctx.hasError()) return nullptr;
     }
 }
 
 Expr* SQParser::ShiftExp()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr *lhs = PlusExp();
+    if (_ctx.hasError()) return nullptr;
     for (;;) {
         nc.inc();
+        if (_ctx.hasError()) return nullptr;
         switch (_token) {
         case TK_USHIFTR: lhs = BIN_EXP(&SQParser::PlusExp, TO_USHR, lhs); break;
         case TK_SHIFTL: lhs = BIN_EXP(&SQParser::PlusExp, TO_SHL, lhs); break;
         case TK_SHIFTR: lhs = BIN_EXP(&SQParser::PlusExp, TO_SHR, lhs); break;
         default: return lhs;
         }
+        if (_ctx.hasError()) return nullptr;
     }
 }
 
@@ -776,24 +875,31 @@ void SQParser::checkSuspiciousUnaryOp(SQInteger pprevTok, SQInteger tok, unsigne
 Expr* SQParser::PlusExp()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr *lhs = MultExp();
+    if (_ctx.hasError()) return nullptr;
     for (;;) {
         nc.inc();
+        if (_ctx.hasError()) return nullptr;
         switch (_token) {
         case '+': lhs = BIN_EXP(&SQParser::MultExp, TO_ADD, lhs); break;
         case '-': lhs = BIN_EXP(&SQParser::MultExp, TO_SUB, lhs); break;
 
         default: return lhs;
         }
+        if (_ctx.hasError()) return nullptr;
     }
 }
 
 Expr* SQParser::MultExp()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr *lhs = PrefixedExpr();
+    if (_ctx.hasError()) return nullptr;
     for (;;) {
         nc.inc();
+        if (_ctx.hasError()) return nullptr;
         switch (_token) {
         case '*': lhs = BIN_EXP(&SQParser::PrefixedExpr, TO_MUL, lhs); break;
         case '/': lhs = BIN_EXP(&SQParser::PrefixedExpr, TO_DIV, lhs); break;
@@ -801,6 +907,7 @@ Expr* SQParser::MultExp()
 
         default: return lhs;
         }
+        if (_ctx.hasError()) return nullptr;
     }
 }
 
@@ -830,12 +937,15 @@ static const char *opname(SQInteger op) {
 Expr* SQParser::PrefixedExpr()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     //if 'pos' != -1 the previous variable is a local variable
     SQInteger pos;
     Expr *e = Factor(pos);
+    if (_ctx.hasError()) return nullptr;
     bool nextIsNullable = false;
     for(;;) {
         nc.inc();
+        if (_ctx.hasError()) return nullptr;
         switch(_token) {
         case '.':
         case TK_NULLGETSTR:
@@ -849,14 +959,16 @@ Expr* SQParser::PrefixedExpr()
 
             SQInteger tok = _token;
 
-            Lex();
+            if (!Lex()) return nullptr;
 
             if ((_lex._prevflags & (TF_PREP_SPACE | TF_PREP_EOL)) != 0) {
-              throwError("Separate access operator '%s' with its following name is forbidden", opname(tok));
+              reportError("Separate access operator '%s' with its following name is forbidden", opname(tok));
+              return nullptr;
             }
 
             Expr *receiver = e;
             Id *id = (Id *)Expect(TK_IDENTIFIER);
+            if (_ctx.hasError()) return nullptr;
             assert(id);
             // Use end from Id's span (after the identifier)
             e = newNode<GetFieldExpr>(receiver, id->name(), nextIsNullable, isTypeMethod, id->sourceSpan().end); //-V522
@@ -864,20 +976,24 @@ Expr* SQParser::PrefixedExpr()
         }
         case '[':
         case TK_NULLGETOBJ: {
-            if (_token == TK_NULLGETOBJ || nextIsNullable)
-            {
+            if (_token == TK_NULLGETOBJ || nextIsNullable) {
                 nextIsNullable = true;
             }
             if(_lex._prevtoken == '\n')
-                throwError("cannot break deref/or comma needed after [exp]=exp slot declaration");
+            {
+                reportError("cannot break deref/or comma needed after [exp]=exp slot declaration");
+                return nullptr;
+            }
             if (_token == '[')
               checkSuspiciousBracket();
 
-            Lex();
+            if (!Lex()) return nullptr;
             Expr *receiver = e;
             Expr *key = Expression(SQE_RVALUE);
+            if (_ctx.hasError()) return nullptr;
             SourceLoc end = _lex.currentPos();
             Expect(']');
+            if (_ctx.hasError()) return nullptr;
             e = newNode<GetSlotExpr>(receiver, key, nextIsNullable, end);
             break;
         }
@@ -888,7 +1004,7 @@ Expr* SQParser::PrefixedExpr()
                 if(IsEndOfStatement()) return e;
                 SQInteger diff = (_token==TK_MINUSMINUS) ? -1 : 1;
                 SourceLoc opEnd = _lex.currentPos();
-                Lex();
+                if (!Lex()) return nullptr;
                 e = newNode<IncExpr>(e, diff, IF_POSTFIX, opEnd);
             }
             return e;
@@ -904,16 +1020,18 @@ Expr* SQParser::PrefixedExpr()
             if (_token == '(')
               checkSuspiciousBracket();
 
-            Lex();
+            if (!Lex()) return nullptr;
             while (_token != ')') {
-                call->addArgument(Expression(SQE_FUNCTION_ARG));
+                auto *value = Expression(SQE_FUNCTION_ARG);
+                if (_ctx.hasError()) return nullptr;
+                call->addArgument(value);
                 if (_token == ',') {
-                    Lex();
+                    if (!Lex()) return nullptr;
                 }
             }
 
             call->setSpanEnd(_lex.currentPos());
-            Lex();
+            if (!Lex()) return nullptr;
             e = call;
             break;
         }
@@ -937,7 +1055,7 @@ Expr *SQParser::parseStringTemplate() {
     _lex._state = LS_TEMPLATE;
     _lex._expectedToken = TK_TEMPLATE_PREFIX;
 
-    Lex();
+    if (!Lex()) return nullptr;
     int idx = 0;
 
     sqvector<char> formatString(_ctx.allocContext());
@@ -950,7 +1068,7 @@ Expr *SQParser::parseStringTemplate() {
     while ((tok = _token) != SQUIRREL_EOB) {
 
       if (tok != TK_TEMPLATE_PREFIX && tok != TK_TEMPLATE_INFIX && tok != TK_TEMPLATE_SUFFIX) {
-          throwError("expected 'STRING_LITERAL'");
+          reportError("expected 'STRING_LITERAL'");
           return nullptr;
       }
 
@@ -960,12 +1078,13 @@ Expr *SQParser::parseStringTemplate() {
         appendStringData(formatString, buffer);
         _lex._expectedToken = -1;
         _lex._state = LS_REGULAR;
-        Lex();
+        if (!Lex()) return nullptr;
         Expr *arg = Expression(SQE_FUNCTION_ARG);
+        if (_ctx.hasError()) return nullptr;
         args.push_back(arg);
 
         if (_token != '}') {
-            throwError("expected '}'");
+            reportError("expected '}'");
             return nullptr;
         }
 
@@ -977,7 +1096,7 @@ Expr *SQParser::parseStringTemplate() {
       else {
         break;
       }
-      Lex();
+      if (!Lex()) return nullptr;
     }
 
     formatString.push_back('\0');
@@ -1007,7 +1126,7 @@ Expr *SQParser::parseStringTemplate() {
 
     _lex._expectedToken = -1;
     _lex._state = LS_REGULAR;
-    Lex();
+    if (!Lex()) return nullptr;
 
     return result;
 }
@@ -1015,30 +1134,34 @@ Expr *SQParser::parseStringTemplate() {
 Expr* SQParser::Factor(SQInteger &pos)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr *r = NULL;
 
     switch(_token)
     {
     case TK_STRING_LITERAL:
         r = newStringLiteral(_lex._svalue);
-        Lex();
+        if (!Lex()) return nullptr;
         break;
     case TK_TEMPLATE_OP:
         r = parseStringTemplate();
+        if (_ctx.hasError()) return nullptr;
         break;
     case TK_IDENTIFIER:
         r = newId(_lex._svalue);
-        Lex();
+        if (!Lex()) return nullptr;
         break;
     case TK_THIS: {
         SourceSpan span = _lex.tokenSpan();
-        Lex();
+        if (!Lex()) return nullptr;
         r = newNode<Id>(span, "this");
         break;
     }
     case TK_DOUBLE_COLON: { // "::"
-        if (_lang_features & LF_FORBID_ROOT_TABLE)
-            throwError("Access to root table is forbidden");
+        if (_lang_features & LF_FORBID_ROOT_TABLE) {
+            reportError("Access to root table is forbidden");
+            return nullptr;
+        }
         SourceSpan span = _lex.tokenSpan();
         _token = '.'; /* hack: drop into PrefixExpr, case '.'*/
         r = newNode<RootTableAccessExpr>(span);
@@ -1046,40 +1169,41 @@ Expr* SQParser::Factor(SQInteger &pos)
     }
     case TK_NULL: {
         SourceSpan span = _lex.tokenSpan();
-        Lex();
+        if (!Lex()) return nullptr;
         r = newNode<LiteralExpr>(span);
         break;
     }
     case TK_INTEGER: {
         SourceSpan span = _lex.tokenSpan();
         SQInteger val = _lex._nvalue;
-        Lex();
+        if (!Lex()) return nullptr;
         r = newNode<LiteralExpr>(span, val);
         break;
     }
     case TK_FLOAT: {
         SourceSpan span = _lex.tokenSpan();
         SQFloat val = _lex._fvalue;
-        Lex();
+        if (!Lex()) return nullptr;
         r = newNode<LiteralExpr>(span, val);
         break;
     }
     case TK_TRUE: case TK_FALSE: {
         SourceSpan span = _lex.tokenSpan();
         bool val = (_token == TK_TRUE);
-        Lex();
+        if (!Lex()) return nullptr;
         r = newNode<LiteralExpr>(span, val);
         break;
     }
     case '[': {
             SourceLoc start = _lex.tokenStart();
-            Lex();
+            if (!Lex()) return nullptr;
             ArrayExpr *arr = newNode<ArrayExpr>(arena(), start);
             bool commaSeparated = false;
             bool spaceSeparated = false;
             bool reported = false;
             while(_token != ']') {
                 Expr *v = parseSpreadOrExpression(SQE_ARRAY_ELEM);
+                if (_ctx.hasError()) return nullptr;
                 arr->addValue(v);
                 if (_token == ',') {
                     commaSeparated = true;
@@ -1094,20 +1218,21 @@ Expr* SQParser::Factor(SQInteger &pos)
                 }
 
                 if (_token == ',') {
-                    Lex();
+                    if (!Lex()) return nullptr;
                 }
             }
             arr->setSpanEnd(_lex.currentPos());
-            Lex();
+            if (!Lex()) return nullptr;
             r = arr;
         }
         break;
     case '{': {
         SourceLoc start = _lex.tokenStart();
-        Lex();
+        if (!Lex()) return nullptr;
         TableExpr *t = newNode<TableExpr>(arena(), start);
         _docObjectStack.push_back(nullptr);
         ParseTableOrClass(t, ',', '}');
+        if (_ctx.hasError()) return nullptr;
         _docObjectStack.pop_back();
         // TableExpr end is set by ParseTableOrClass via Lex() after '}'
         r = t;
@@ -1115,86 +1240,103 @@ Expr* SQParser::Factor(SQInteger &pos)
     }
     case TK_FUNCTION:
         r = FunctionExp(false);
+        if (_ctx.hasError()) return nullptr;
         break;
     case '@':
         r = FunctionExp(true);
+        if (_ctx.hasError()) return nullptr;
         break;
     case TK_CLASS: {
         SourceLoc classStart = _lex.tokenStart();
-        Lex();
+        if (!Lex()) return nullptr;
         r = ClassExp(classStart, NULL);
+        if (_ctx.hasError()) return nullptr;
         break;
     }
     case '-': {
         SourceLoc opStart = _lex.tokenStart();
-        Lex();
+        if (!Lex()) return nullptr;
         switch(_token) {
         case TK_INTEGER: {
             SourceSpan span = {opStart, _lex.currentPos()};
             SQInteger val = -_lex._nvalue;
-            Lex();
+            if (!Lex()) return nullptr;
             r = newNode<LiteralExpr>(span, val);
             break;
         }
         case TK_FLOAT: {
             SourceSpan span = {opStart, _lex.currentPos()};
             SQFloat val = -_lex._fvalue;
-            Lex();
+            if (!Lex()) return nullptr;
             r = newNode<LiteralExpr>(span, val);
             break;
         }
         default:
-            r = newNode<UnExpr>(TO_NEG, opStart, PrefixedExpr());
+            Expr *argument = PrefixedExpr();
+            if (_ctx.hasError()) return nullptr;
+            r = newNode<UnExpr>(TO_NEG, opStart, argument);
             break;
         }
         break;
     }
     case '!': {
         SourceLoc opStart = _lex.tokenStart();
-        Lex();
-        r = newNode<UnExpr>(TO_NOT, opStart, PrefixedExpr());
+        if (!Lex()) return nullptr;
+        Expr *argument = PrefixedExpr();
+        if (_ctx.hasError()) return nullptr;
+        r = newNode<UnExpr>(TO_NOT, opStart, argument);
         break;
     }
     case '~': {
         SourceLoc opStart = _lex.tokenStart();
-        Lex();
+        if (!Lex()) return nullptr;
         if(_token == TK_INTEGER)  {
             SourceSpan span = {opStart, _lex.currentPos()};
             SQInteger val = ~_lex._nvalue;
-            Lex();
+            if (!Lex()) return nullptr;
             r = newNode<LiteralExpr>(span, val);
         }
         else {
-            r = newNode<UnExpr>(TO_BNOT, opStart, PrefixedExpr());
+            Expr *argument = PrefixedExpr();
+            if (_ctx.hasError()) return nullptr;
+            r = newNode<UnExpr>(TO_BNOT, opStart, argument);
         }
         break;
     }
     case TK_TYPEOF: {
         SourceLoc opStart = _lex.tokenStart();
-        Lex();
-        r = newNode<UnExpr>(TO_TYPEOF, opStart, PrefixedExpr());
+        if (!Lex()) return nullptr;
+        Expr *argument = PrefixedExpr();
+        if (_ctx.hasError()) return nullptr;
+        r = newNode<UnExpr>(TO_TYPEOF, opStart, argument);
         break;
     }
     case TK_RESUME: {
         SourceLoc opStart = _lex.tokenStart();
-        Lex();
-        r = newNode<UnExpr>(TO_RESUME, opStart, PrefixedExpr());
+        if (!Lex()) return nullptr;
+        Expr *argument = PrefixedExpr();
+        if (_ctx.hasError()) return nullptr;
+        r = newNode<UnExpr>(TO_RESUME, opStart, argument);
         break;
     }
     case TK_AWAIT: {
         SourceLoc opStart = _lex.tokenStart();
-        Lex();
-        r = newNode<UnExpr>(TO_AWAIT, opStart, PrefixedExpr());
+        if (!Lex()) return nullptr;
+        Expr *argument = PrefixedExpr();
+        if (_ctx.hasError()) return nullptr;
+        r = newNode<UnExpr>(TO_AWAIT, opStart, argument);
         break;
     }
     case TK_ASYNC: {
         SourceLoc asyncStart = _lex.tokenStart();
-        Lex();
+        if (!Lex()) return nullptr;
         if (_token != TK_FUNCTION && _token != '@') {
-            throwError("expected function or @");
+            reportError("expected function or @");
+            return nullptr;
         }
         bool isLambda = (_token == '@');
         FunctionExpr *f = FunctionExp(isLambda);
+        if (_ctx.hasError()) return nullptr;
         f->setAsync(true);
         f->setSpanStart(asyncStart);
         r = f;
@@ -1202,66 +1344,80 @@ Expr* SQParser::Factor(SQInteger &pos)
     }
     case TK_CLONE: {
         SourceLoc opStart = _lex.tokenStart();
-        Lex();
-        r = newNode<UnExpr>(TO_CLONE, opStart, PrefixedExpr());
+        if (!Lex()) return nullptr;
+        Expr *argument = PrefixedExpr();
+        if (_ctx.hasError()) return nullptr;
+        r = newNode<UnExpr>(TO_CLONE, opStart, argument);
         break;
     }
     case TK_CONST: {
         SourceLoc opStart = _lex.tokenStart();
-        Lex();
-        r = newNode<UnExpr>(TO_INLINE_CONST, opStart, PrefixedExpr());
+        if (!Lex()) return nullptr;
+        Expr *argument = PrefixedExpr();
+        if (_ctx.hasError()) return nullptr;
+        r = newNode<UnExpr>(TO_INLINE_CONST, opStart, argument);
         break;
     }
     case TK_MINUSMINUS :
     case TK_PLUSPLUS :
         r = PrefixIncDec(_token);
+        if (_ctx.hasError()) return nullptr;
         break;
     case TK_DELETE :
         if (_lang_features & LF_FORBID_DELETE_OP) {
-            throwError("Usage of 'delete' operator is forbidden. Use 'o.$rawdelete(\"key\")' instead");
+            reportError("Usage of 'delete' operator is forbidden. Use 'o.$rawdelete(\"key\")' instead");
+            return nullptr;
         }
         r = DeleteExpr();
+        if (_ctx.hasError()) return nullptr;
         break;
     case '(': {
         SourceLoc start = _lex.tokenStart();
-        Lex();
+        if (!Lex()) return nullptr;
         Expr *inner = Expression(_expression_context);
+        if (_ctx.hasError()) return nullptr;
         SourceLoc closeParenEnd = _lex.currentPos();
         Expect(')');
+        if (_ctx.hasError()) return nullptr;
         r = newNode<UnExpr>(TO_PAREN, start, inner);
         r->setSpanEnd(closeParenEnd);
         break;
     }
     case TK_CODE_BLOCK_EXPR: {
-        if ((_lang_features & LF_ALLOW_COMPILER_INTERNALS) == 0)
-            throwError("Access to compiler internals is forbidden");
+        if ((_lang_features & LF_ALLOW_COMPILER_INTERNALS) == 0) {
+            reportError("Access to compiler internals is forbidden");
+            return nullptr;
+        }
         SQExpressionContext saved_expression_context = _expression_context;
         _expression_context = SQE_REGULAR;
         SourceLoc start = _lex.tokenStart();
-        Lex();
+        if (!Lex()) return nullptr;
         Block *blk = parseStatements(start);
+        if (_ctx.hasError()) return nullptr;
         blk->setIsExprBlock();
         blk->setSpanEnd(_lex.currentPos());
         r = newNode<CodeBlockExpr>(blk);
         Expect('}');
+        if (_ctx.hasError()) return nullptr;
         _expression_context = saved_expression_context;
         break;
     }
     case TK___LINE__: {
         SourceSpan span = _lex.tokenSpan();
         SQInteger val = _lex._currentline;
-        Lex();
+        if (!Lex()) return nullptr;
         r = newNode<LiteralExpr>(span, val);
         break;
     }
     case TK___FILE__: {
         SourceSpan span = _lex.tokenSpan();
-        Lex();
+        if (!Lex()) return nullptr;
         r = newNode<LiteralExpr>(span, _sourcename);
         break;
     }
     default:
-        throwError("expected 'expression'");
+        reportError("expected 'expression'");
+        return nullptr;
     }
     return r;
 }
@@ -1269,6 +1425,7 @@ Expr* SQParser::Factor(SQInteger &pos)
 void SQParser::ParseTableOrClass(TableExpr *decl, SQInteger separator, SQInteger terminator)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return;
     NewObjectType otype = separator==',' ? NEWOBJ_TABLE : NEWOBJ_CLASS;
 
     while(_token != terminator) {
@@ -1280,18 +1437,18 @@ void SQParser::ParseTableOrClass(TableExpr *decl, SQInteger separator, SQInteger
         if(otype == NEWOBJ_CLASS) {
             if(_token == TK_STATIC) {
                 flags |= TMF_STATIC;
-                Lex();
+                if (!Lex()) return;
                 keySpan = _lex.tokenSpan();
             }
         }
         if (_token == TK_ASYNC) {
             asyncKeywordStart = _lex.tokenStart();
-            Lex();
+            if (!Lex()) return;
             if (_token == TK_IDENTIFIER && isConstructorName(_lex._svalue)) {
-                throwError("'async constructor' is not allowed: a constructor must return the new instance, not a Future");
+                return reportError("'async constructor' is not allowed: a constructor must return the new instance, not a Future");
             }
             else if (_token != TK_FUNCTION) {
-                throwError("expected function");
+                return reportError("expected function");
             }
             isAsync = true;
         }
@@ -1299,30 +1456,36 @@ void SQParser::ParseTableOrClass(TableExpr *decl, SQInteger separator, SQInteger
         switch (_token) {
         case TK_DOCSTRING: {
             onDocString(_lex._svalue);
-            Lex();
+            if (_ctx.hasError()) return;
+            if (!Lex()) return;
             break;
         }
         case TK_VARPARAMS: {
             if (otype == NEWOBJ_CLASS)
-                throwError("spread is not allowed in a class");
+                return reportError("spread is not allowed in a class");
             SourceLoc spreadStart = _lex.tokenStart();
-            Lex();
+            if (!Lex()) return;
             Expr *source = Expression(SQE_RVALUE);
+            if (_ctx.hasError()) return;
             decl->addMember(nullptr, newNode<UnExpr>(TO_SPREAD, spreadStart, source), flags);
             break;
         }
         case TK_FUNCTION: {
             SourceLoc funcStart = isAsync ? asyncKeywordStart : _lex.tokenStart();
-            Lex();
+            if (!Lex()) return;
             FuncAttrFlagsType attr = ParseFunctionAttributes();
+            if (_ctx.hasError()) return;
             if (isAsync && _token == TK_IDENTIFIER && isMetaMethodName(_lex._svalue)) {
-                throwError("'async' is not allowed on metamethod");
+                return reportError("'async' is not allowed on metamethod");
             }
             Id *funcName = (Id *)Expect(TK_IDENTIFIER);
+            if (_ctx.hasError()) return;
             assert(funcName);
             LiteralExpr *key = newNode<LiteralExpr>(funcName->sourceSpan(), funcName->name()); //-V522
             Expect('(');
+            if (_ctx.hasError()) return;
             FunctionExpr *f = CreateFunction(funcStart, funcName);
+            if (_ctx.hasError()) return;
             f->setPure(attr & FATTR_PURE);
             f->setNodiscard(attr & FATTR_NODISCARD);
             if (isAsync)
@@ -1331,33 +1494,43 @@ void SQParser::ParseTableOrClass(TableExpr *decl, SQInteger separator, SQInteger
         }
         break;
         case '[': {
-            Lex();
+            if (!Lex()) return;
 
             Expr *key = Expression(SQE_RVALUE); //-V522
+            if (_ctx.hasError()) return;
             assert(key);
             Expect(']');
+            if (_ctx.hasError()) return;
             Expect('=');
+            if (_ctx.hasError()) return;
             Expr *value = Expression(SQE_RVALUE);
+            if (_ctx.hasError()) return;
             decl->addMember(key, value, flags | TMF_DYNAMIC_KEY);
             break;
         }
         case TK_STRING_LITERAL: //JSON
             if (otype == NEWOBJ_TABLE) { //only works for tables
                 LiteralExpr *key = (LiteralExpr *)Expect(TK_STRING_LITERAL);  //-V522
+                if (_ctx.hasError()) return;
                 assert(key);
                 Expect(':');
+                if (_ctx.hasError()) return;
                 Expr *expr = Expression(SQE_RVALUE);
+                if (_ctx.hasError()) return;
                 decl->addMember(key, expr, flags | TMF_JSON);
                 break;
             }  //-V796
         default: {
             Id *id = (Id *)Expect(TK_IDENTIFIER);
+            if (_ctx.hasError()) return;
             assert(id);
             LiteralExpr *key = newNode<LiteralExpr>(keySpan, id->name()); //-V522
 
             if (_token == '(' && isConstructorName(id->name())) {
-                Lex();
-                decl->addMember(key, CreateFunction(keySpan.start, id, false, true), flags);
+                if (!Lex()) return;
+                FunctionExpr *ctor = CreateFunction(keySpan.start, id, false, true);
+                if (_ctx.hasError()) return;
+                decl->addMember(key, ctor, flags);
             }
             else if ((otype == NEWOBJ_TABLE) &&
                 (_token == TK_IDENTIFIER || _token == separator || _token == terminator || _token == '['
@@ -1366,16 +1539,20 @@ void SQParser::ParseTableOrClass(TableExpr *decl, SQInteger separator, SQInteger
             }
             else {
                 Expect('=');
+                if (_ctx.hasError()) return;
                 Expr *expr = Expression(SQE_RVALUE);
+                if (_ctx.hasError()) return;
                 decl->addMember(key, expr, flags);
             }
         }
         }
-        if (_token == separator) Lex(); //optional comma/semicolon
+        if (_token == separator) {
+            if (!Lex()) return;
+        } //optional comma/semicolon
     }
 
     decl->setSpanEnd(_lex.currentPos());
-    Lex();
+    if (!Lex()) return;
 }
 
 Decl *SQParser::parseLocalFunctionExprStmt(bool assignable, SourceLoc keywordStart, bool isAsync)
@@ -1383,12 +1560,16 @@ Decl *SQParser::parseLocalFunctionExprStmt(bool assignable, SourceLoc keywordSta
     SourceLoc funcStart = _lex.tokenStart();
 
     assert(_token == TK_FUNCTION);
-    Lex();
+    if (!Lex()) return nullptr;
 
     FuncAttrFlagsType attr = ParseFunctionAttributes();
+    if (_ctx.hasError()) return nullptr;
     Id *varname = (Id *)Expect(TK_IDENTIFIER);
+    if (_ctx.hasError()) return nullptr;
     Expect('(');
+    if (_ctx.hasError()) return nullptr;
     FunctionExpr *f = CreateFunction(funcStart, varname, false);
+    if (_ctx.hasError()) return nullptr;
     f->setPure(attr & FATTR_PURE);
     f->setNodiscard(attr & FATTR_NODISCARD);
     f->setAsync(isAsync);
@@ -1401,10 +1582,12 @@ Decl *SQParser::parseLocalClassExprStmt(bool assignable, SourceLoc keywordStart)
     SourceLoc classStart = _lex.tokenStart();
 
     assert(_token == TK_CLASS);
-    Lex();
+    if (!Lex()) return nullptr;
 
     Id *varname = (Id *)Expect(TK_IDENTIFIER);
+    if (_ctx.hasError()) return nullptr;
     ClassExpr *cls = ClassExp(classStart, NULL);
+    if (_ctx.hasError()) return nullptr;
     VarDecl *d = newNode<VarDecl>(keywordStart, varname, cls, assignable); //-V522
     return d;
 }
@@ -1412,11 +1595,12 @@ Decl *SQParser::parseLocalClassExprStmt(bool assignable, SourceLoc keywordStart)
 Decl* SQParser::parseLocalDeclStatement(bool onlySingleVariable)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
 
     assert(_token == TK_LET || _token == TK_LOCAL);
     SourceLoc keywordStart = _lex.tokenStart();
     bool assignable = _token == TK_LOCAL;
-    Lex();
+    if (!Lex()) return nullptr;
 
     if (_token == TK_FUNCTION) {
         return parseLocalFunctionExprStmt(assignable, keywordStart);
@@ -1431,20 +1615,24 @@ Decl* SQParser::parseLocalDeclStatement(bool onlySingleVariable)
     SQInteger destructurer = 0;
 
     if (_token == '{' || _token == '[') {
-        if (onlySingleVariable)
-            throwError("Only single variable declaration is allowed here");
+        if (onlySingleVariable) {
+            reportError("Only single variable declaration is allowed here");
+            return nullptr;
+        }
 
         destructurer = _token;
-        Lex();
+        if (!Lex()) return nullptr;
         // Use keywordStart (position of 'local'/'let') so span includes the keyword
         decls = dd = newNode<DestructuringDecl>(arena(), keywordStart, destructurer == '{' ? DT_TABLE : DT_ARRAY);
     }
 
     do {
         Id *varname = (Id *)Expect(TK_IDENTIFIER);
+        if (_ctx.hasError()) return nullptr;
         assert(varname);
         VarDecl *cur = NULL;
         unsigned typeMask = _token == ':' ? parseTypeMask(destructurer == 0) : ~0u;
+        if (_ctx.hasError()) return nullptr;
 
         // Determine start position:
         // - For destructured vars, use varname's span start (keyword covered by DestructuringDecl)
@@ -1454,8 +1642,9 @@ Decl* SQParser::parseLocalDeclStatement(bool onlySingleVariable)
         SourceLoc varStart = isFirstNonDestructured ? keywordStart : varname->sourceSpan().start; //-V522
 
         if(_token == '=') {
-            Lex();
+            if (!Lex()) return nullptr;
             Expr *expr = Expression(SQE_REGULAR);
+            if (_ctx.hasError()) return nullptr;
             if (!assignable && expr->op() == TO_FUNCTION) {
               FunctionExpr *f = expr->asFunctionExpr();
               if (!f->name() || f->name()[0] == '(') {
@@ -1483,7 +1672,7 @@ Decl* SQParser::parseLocalDeclStatement(bool onlySingleVariable)
 
         if (destructurer) {
             if (_token == ',') {
-                Lex();
+                if (!Lex()) return nullptr;
                 if (_token == ']' || _token == '}')
                     break;
             }
@@ -1494,9 +1683,11 @@ Decl* SQParser::parseLocalDeclStatement(bool onlySingleVariable)
         }
         else {
             if (_token == ',') {
-                if (onlySingleVariable)
-                    throwError("Only single variable declaration is allowed here");
-                Lex();
+                if (onlySingleVariable) {
+                    reportError("Only single variable declaration is allowed here");
+                    return nullptr;
+                }
+                if (!Lex()) return nullptr;
             }
             else
                 break;
@@ -1505,9 +1696,13 @@ Decl* SQParser::parseLocalDeclStatement(bool onlySingleVariable)
 
     if (destructurer) {
         Expect(destructurer=='[' ? ']' : '}');
+        if (_ctx.hasError()) return nullptr;
         Expect('=');
+        if (_ctx.hasError()) return nullptr;
         assert(dd);
-        dd->setExpression(Expression(SQE_RVALUE)); //-V522
+        Expr *value = Expression(SQE_RVALUE);
+        if (_ctx.hasError()) return nullptr;
+        dd->setExpression(value);
         return dd;
     } else {
         return decls ? static_cast<Decl*>(decls) : decl;
@@ -1517,26 +1712,31 @@ Decl* SQParser::parseLocalDeclStatement(bool onlySingleVariable)
 Statement* SQParser::IfLikeBlock(bool &wrapped)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Statement *stmt = NULL;
-    if (_token == '{')
-    {
+    if (_token == '{') {
         wrapped = false;
         SourceLoc blockStart = _lex.tokenStart();
-        Lex();
+        if (!Lex()) return nullptr;
         Block *block = parseStatements(blockStart);
+        if (_ctx.hasError()) return nullptr;
         block->setSpanEnd(_lex.currentPos());
         Expect('}');
+        if (_ctx.hasError()) return nullptr;
         stmt = block;
     }
     else {
         wrapped = true;
         stmt = parseStatement();
+        if (_ctx.hasError()) return nullptr;
         SourceSpan stmtSpan = stmt->sourceSpan(); //-V522
         Block *block = newNode<Block>(arena(), stmtSpan.start);
         block->addStatement(stmt);
         block->setSpanEnd(stmtSpan.end);
         stmt = block;
-        if (_lex._prevtoken != '}' && _lex._prevtoken != ';') OptionalSemicolon();
+        if (_lex._prevtoken != '}' && _lex._prevtoken != ';') {
+            if (!OptionalSemicolon()) return nullptr;
+        }
     }
 
     return stmt;
@@ -1545,26 +1745,33 @@ Statement* SQParser::IfLikeBlock(bool &wrapped)
 Statement * SQParser::parseIfStatement()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
 
     SourceLoc start = _lex.tokenStart();
 
     SQInteger prevTok = _lex._prevtoken;
 
-    Consume(TK_IF);
+    if (!Consume(TK_IF)) return nullptr;
 
     Statement *initializer = NULL;
     Expr *cond = NULL;
 
     Expect('(');
+    if (_ctx.hasError()) return nullptr;
     if (_token == TK_LOCAL || _token == TK_LET) {
         initializer = parseLocalDeclStatement(true);
+        if (_ctx.hasError()) return nullptr;
         assert(initializer);
         if (initializer->asDeclaration()->asVarDecl()->initializer() == NULL) //-V522
-            throwError("Initialization required");
+        {
+            reportError("Initialization required");
+            return nullptr;
+        }
 
         if (_token == ';') {
-            Lex();
+            if (!Lex()) return nullptr;
             cond = Expression(SQE_IF);
+            if (_ctx.hasError()) return nullptr;
         }
         else {
             Id* nameId = initializer->asDeclaration()->asVarDecl()->nameId(); //-V522
@@ -1573,23 +1780,27 @@ Statement * SQParser::parseIfStatement()
     }
     else {
         cond = Expression(SQE_IF);
+        if (_ctx.hasError()) return nullptr;
     }
     Expect(')');
+    if (_ctx.hasError()) return nullptr;
 
     checkBraceIndentationStyle();
 
     bool wrapped = false;
 
     Statement *thenB = IfLikeBlock(wrapped);
+    if (_ctx.hasError()) return nullptr;
     Statement *elseB = NULL;
     if (_token == TK_ELSE) {
         SourceSpan elseSpan = _lex.tokenSpan();
-        Lex();
+        if (!Lex()) return nullptr;
         if (_token != '{' && prevTok != TK_ELSE && wrapped && start.line != elseSpan.start.line && start.column != elseSpan.start.column) {
           _ctx.reportDiagnostic(DiagnosticsId::DI_SUSPICIOUS_FMT, elseSpan.start.line, elseSpan.start.column, elseSpan.textWidth());
         }
         checkBraceIndentationStyle();
         elseB = IfLikeBlock(wrapped);
+        if (_ctx.hasError()) return nullptr;
         if (!IsEndOfStatement()) {
           reportDiagnostic(DiagnosticsId::DI_STMT_SAME_LINE, "else");
         }
@@ -1623,18 +1834,23 @@ Statement * SQParser::parseIfStatement()
 WhileStatement* SQParser::parseWhileStatement()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
 
     SourceLoc start = _lex.tokenStart();
 
-    Consume(TK_WHILE);
+    if (!Consume(TK_WHILE)) return nullptr;
 
     Expect('(');
+    if (_ctx.hasError()) return nullptr;
     Expr *cond = Expression(SQE_LOOP_CONDITION);
+    if (_ctx.hasError()) return nullptr;
     Expect(')');
+    if (_ctx.hasError()) return nullptr;
 
     bool wrapped = false;
     checkBraceIndentationStyle();
     Statement *body = IfLikeBlock(wrapped);
+    if (_ctx.hasError()) return nullptr;
 
     if (!IsEndOfStatement()) {
       reportDiagnostic(DiagnosticsId::DI_STMT_SAME_LINE, "while loop body");
@@ -1653,21 +1869,27 @@ WhileStatement* SQParser::parseWhileStatement()
 DoWhileStatement* SQParser::parseDoWhileStatement()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
 
     SourceLoc start = _lex.tokenStart();
 
-    Consume(TK_DO); // DO
+    if (!Consume(TK_DO)) return nullptr; // DO
 
     bool wrapped = false;
     checkBraceIndentationStyle();
     Statement *body = IfLikeBlock(wrapped);
+    if (_ctx.hasError()) return nullptr;
 
     Expect(TK_WHILE);
+    if (_ctx.hasError()) return nullptr;
 
     Expect('(');
+    if (_ctx.hasError()) return nullptr;
     Expr *cond = Expression(SQE_LOOP_CONDITION);
+    if (_ctx.hasError()) return nullptr;
     SourceLoc end = _lex.currentPos();
     Expect(')');
+    if (_ctx.hasError()) return nullptr;
 
     return newNode<DoWhileStatement>(start, body, cond, end);
 }
@@ -1675,36 +1897,47 @@ DoWhileStatement* SQParser::parseDoWhileStatement()
 ForStatement* SQParser::parseForStatement()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
 
     SourceLoc start = _lex.tokenStart();
 
-    Consume(TK_FOR);
+    if (!Consume(TK_FOR)) return nullptr;
 
     Expect('(');
+    if (_ctx.hasError()) return nullptr;
 
     Node *init = NULL;
-    if (_token == TK_LOCAL)
+    if (_token == TK_LOCAL) {
         init = parseLocalDeclStatement();
+        if (_ctx.hasError()) return nullptr;
+    }
     else if (_token != ';') {
         init = parseCommaExpr(SQE_REGULAR);
+        if (_ctx.hasError()) return nullptr;
     }
     Expect(';');
+    if (_ctx.hasError()) return nullptr;
 
     Expr *cond = NULL;
     if(_token != ';') {
         cond = Expression(SQE_LOOP_CONDITION);
+        if (_ctx.hasError()) return nullptr;
     }
     Expect(';');
+    if (_ctx.hasError()) return nullptr;
 
     Expr *mod = NULL;
     if(_token != ')') {
         mod = parseCommaExpr(SQE_REGULAR);
+        if (_ctx.hasError()) return nullptr;
     }
     Expect(')');
+    if (_ctx.hasError()) return nullptr;
 
     bool wrapped = false;
     checkBraceIndentationStyle();
     Statement *body = IfLikeBlock(wrapped);
+    if (_ctx.hasError()) return nullptr;
 
     if (!IsEndOfStatement()) {
       reportDiagnostic(DiagnosticsId::DI_STMT_SAME_LINE, "for loop body");
@@ -1724,17 +1957,20 @@ void SQParser::parseDestructuringFields(DestructuringDecl *destr)
 {
     while (_token != '}' && _token != ']' && _token != SQUIRREL_EOB) {
         Id *fieldname = (Id *)Expect(TK_IDENTIFIER);
+        if (_ctx.hasError()) return;
         assert(fieldname);
         if (!fieldname)
             break;
 
         unsigned typeMask = _token == ':' ? parseTypeMask(false) : ~0u;
+        if (_ctx.hasError()) return;
         SourceLoc varStart = fieldname->sourceSpan().start;
 
         Expr *defaultExpr = nullptr;
         if (_token == '=') {
-            Lex();
+            if (!Lex()) return;
             defaultExpr = Expression(SQE_REGULAR);
+            if (_ctx.hasError()) return;
         }
 
         VarDecl *fieldDecl = newNode<VarDecl>(varStart, fieldname, defaultExpr, /*assignable*/false, /*destructured*/true);
@@ -1742,7 +1978,7 @@ void SQParser::parseDestructuringFields(DestructuringDecl *destr)
         destr->addDeclaration(fieldDecl);
 
         if (_token == ',') {
-            Lex();
+            if (!Lex()) return;
             if (_token == ']' || _token == '}')
                 break;
         }
@@ -1756,12 +1992,14 @@ void SQParser::parseDestructuringFields(DestructuringDecl *destr)
 ForeachStatement* SQParser::parseForEachStatement()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
 
     SourceLoc start = _lex.tokenStart();
 
-    Consume(TK_FOREACH);
+    if (!Consume(TK_FOREACH)) return nullptr;
 
     Expect('(');
+    if (_ctx.hasError()) return nullptr;
 
     Id *idxname = NULL;
     Id *valname = NULL;
@@ -1773,10 +2011,12 @@ ForeachStatement* SQParser::parseForEachStatement()
         char buf[32];
         snprintf(buf, sizeof(buf), "@FE_VAL%u", _foreachDestrCounter++);
         Id *surrogateName = newId(buf);
-        Lex(); // consume '{' or '['
+        if (!Lex()) return nullptr; // consume '{' or '['
         valDestr = newNode<DestructuringDecl>(arena(), keywordStart, destructurer == '{' ? DT_TABLE : DT_ARRAY);
         parseDestructuringFields(valDestr);
+        if (_ctx.hasError()) return nullptr;
         Expect(destructurer == '{' ? '}' : ']');
+        if (_ctx.hasError()) return nullptr;
         surrogateName->setSpanEnd(_prevTokEnd);
         valDestr->setExpression(surrogateName);
         return surrogateName;
@@ -1784,34 +2024,45 @@ ForeachStatement* SQParser::parseForEachStatement()
 
     if (_token == '{' || _token == '[') {
         valname = parseValDestructuring();
+        if (_ctx.hasError()) return nullptr;
     }
     else {
         valname = (Id *)Expect(TK_IDENTIFIER);
+        if (_ctx.hasError()) return nullptr;
         assert(valname);
 
         if (_token == ',') {
             idxname = valname;
-            Lex();
+            if (!Lex()) return nullptr;
             if (_token == '{' || _token == '[') {
                 valname = parseValDestructuring();
+                if (_ctx.hasError()) return nullptr;
             }
             else {
                 valname = (Id *)Expect(TK_IDENTIFIER);
+                if (_ctx.hasError()) return nullptr;
                 assert(valname);
                 if (strcmp(idxname->name(), valname->name()) == 0) //-V522
-                    _ctx.throwError(valname, "foreach() key and value names are the same: '%s'", valname->name());
+                {
+                    _ctx.reportError(valname, "foreach() key and value names are the same: '%s'", valname->name());
+                    return nullptr;
+                }
             }
         }
     }
 
     Expect(TK_IN);
+    if (_ctx.hasError()) return nullptr;
 
     Expr *contnr = Expression(SQE_RVALUE);
+    if (_ctx.hasError()) return nullptr;
     Expect(')');
+    if (_ctx.hasError()) return nullptr;
 
     bool wrapped = false;
     checkBraceIndentationStyle();
     Statement *body = IfLikeBlock(wrapped);
+    if (_ctx.hasError()) return nullptr;
 
     if (!IsEndOfStatement()) {
       reportDiagnostic(DiagnosticsId::DI_STMT_SAME_LINE, "foreach loop body");
@@ -1841,42 +2092,55 @@ ForeachStatement* SQParser::parseForEachStatement()
 SwitchStatement* SQParser::parseSwitchStatement()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
 
     SourceLoc start = _lex.tokenStart();
 
-    Consume(TK_SWITCH);
+    if (!Consume(TK_SWITCH)) return nullptr;
 
     Expect('(');
+    if (_ctx.hasError()) return nullptr;
     Expr *switchExpr = Expression(SQE_SWITCH);
+    if (_ctx.hasError()) return nullptr;
     Expect(')');
+    if (_ctx.hasError()) return nullptr;
 
     checkBraceIndentationStyle();
     Expect('{');
+    if (_ctx.hasError()) return nullptr;
 
     SwitchStatement *switchStmt = newNode<SwitchStatement>(start, arena(), switchExpr);
 
     while(_token == TK_CASE) {
-        Consume(TK_CASE);
+        if (!Consume(TK_CASE)) return nullptr;
 
         Expr *cond = Expression(SQE_RVALUE);
+        if (_ctx.hasError()) return nullptr;
         Expect(':');
+        if (_ctx.hasError()) return nullptr;
         SourceLoc caseBodyStart = _lex.tokenStart();
 
         checkBraceIndentationStyle();
-        switchStmt->addCases(cond, parseStatements(caseBodyStart));
+        Block *body = parseStatements(caseBodyStart);
+        if (_ctx.hasError()) return nullptr;
+        switchStmt->addCases(cond, body);
     }
 
     if(_token == TK_DEFAULT) {
-        Consume(TK_DEFAULT);
+        if (!Consume(TK_DEFAULT)) return nullptr;
         Expect(':');
+        if (_ctx.hasError()) return nullptr;
         SourceLoc defaultBodyStart = _lex.tokenStart();
 
         checkBraceIndentationStyle();
-        switchStmt->addDefault(parseStatements(defaultBodyStart));
+        auto *statement = parseStatements(defaultBodyStart);
+        if (_ctx.hasError()) return nullptr;
+        switchStmt->addDefault(statement);
     }
 
     switchStmt->setSpanEnd(_lex.currentPos());
     Expect('}');
+    if (_ctx.hasError()) return nullptr;
 
     return switchStmt;
 }
@@ -1885,6 +2149,7 @@ SwitchStatement* SQParser::parseSwitchStatement()
 LiteralExpr* SQParser::ExpectScalar()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     LiteralExpr *ret = NULL;
     SourceLoc start = _lex.tokenStart();
 
@@ -1906,7 +2171,7 @@ LiteralExpr* SQParser::ExpectScalar()
             ret = newNode<LiteralExpr>(_lex.tokenSpan(), (bool)(_token == TK_TRUE ? 1 : 0));
             break;
         case '-': {
-            Lex();
+            if (!Lex()) return nullptr;
             SourceSpan span = {start, _lex.currentPos()};
             switch(_token)
             {
@@ -1917,15 +2182,17 @@ LiteralExpr* SQParser::ExpectScalar()
                 ret = newNode<LiteralExpr>(span, -_lex._fvalue);
             break;
             default:
-                throwError("scalar expected : integer, float");
+                reportError("scalar expected : integer, float");
+                return nullptr;
             }
             break;
         }
         default:
-            throwError("scalar expected : integer, float, or string");
+            reportError("scalar expected : integer, float, or string");
+            return nullptr;
     }
 
-    Lex();
+    if (!Lex()) return nullptr;
     return ret;
 }
 
@@ -1935,12 +2202,16 @@ ConstDecl* SQParser::parseConstFunctionExprStmt(bool global, SourceLoc declStart
     SourceLoc funcStart = _lex.tokenStart();
 
     assert(_token == TK_FUNCTION);
-    Lex();
+    if (!Lex()) return nullptr;
 
     FuncAttrFlagsType attr = ParseFunctionAttributes();
+    if (_ctx.hasError()) return nullptr;
     Id *funcName = (Id *)Expect(TK_IDENTIFIER);
+    if (_ctx.hasError()) return nullptr;
     Expect('(');
+    if (_ctx.hasError()) return nullptr;
     FunctionExpr *f = CreateFunction(funcStart, funcName, false);
+    if (_ctx.hasError()) return nullptr;
     f->setPure(attr & FATTR_PURE);
     f->setNodiscard(attr & FATTR_NODISCARD);
 
@@ -1953,20 +2224,24 @@ ConstDecl* SQParser::parseConstFunctionExprStmt(bool global, SourceLoc declStart
 ConstDecl* SQParser::parseConstStatement(bool global, SourceLoc globalStart)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     SourceLoc start = globalStart.isValid() ? globalStart : _lex.tokenStart();
-    Lex();
+    if (!Lex()) return nullptr;
 
     if (_token == TK_FUNCTION) {
         return parseConstFunctionExprStmt(global, start);
     }
 
     Id *id = (Id *)Expect(TK_IDENTIFIER);
+    if (_ctx.hasError()) return nullptr;
 
     Expect('=');
+    if (_ctx.hasError()) return nullptr;
     Expr *valExpr = Expression(SQE_RVALUE);
+    if (_ctx.hasError()) return nullptr;
     ConstDecl *d = newNode<ConstDecl>(start, id->name(), valExpr, global); //-V522
 
-    OptionalSemicolon();
+    if (!OptionalSemicolon()) return nullptr;
 
     return d;
 }
@@ -1975,30 +2250,37 @@ ConstDecl* SQParser::parseConstStatement(bool global, SourceLoc globalStart)
 EnumDecl* SQParser::parseEnumStatement(bool global, SourceLoc globalStart)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     SourceLoc start = globalStart.isValid() ? globalStart : _lex.tokenStart();
-    Lex();
+    if (!Lex()) return nullptr;
     Id *id = (Id *)Expect(TK_IDENTIFIER);
+    if (_ctx.hasError()) return nullptr;
 
     EnumDecl *decl = newNode<EnumDecl>(arena(), start, id->name(), global); //-V522
 
     checkBraceIndentationStyle();
     Expect('{');
+    if (_ctx.hasError()) return nullptr;
 
     SQInteger nval = 0;
     while(_token != '}') {
         Id *key = (Id *)Expect(TK_IDENTIFIER);
+        if (_ctx.hasError()) return nullptr;
 
         const char* keyName = key->name(); //-V522
         for (EnumConst& ec : decl->consts())
-            if (*keyName == *ec.id && !strcmp(keyName, ec.id))
-                throwError("duplicate key '%s'", keyName);
+            if (*keyName == *ec.id && !strcmp(keyName, ec.id)) {
+                reportError("duplicate key '%s'", keyName);
+                return nullptr;
+            }
 
         LiteralExpr *valExpr = NULL;
         if(_token == '=') {
             // TODO1: should it behave like C does?
             // TODO2: should float and string literal be allowed here?
-            Lex();
+            if (!Lex()) return nullptr;
             valExpr = ExpectScalar();
+            if (_ctx.hasError()) return nullptr;
         }
         else {
             valExpr = newNode<LiteralExpr>(key->sourceSpan(), nval++);
@@ -2006,11 +2288,13 @@ EnumDecl* SQParser::parseEnumStatement(bool global, SourceLoc globalStart)
 
         decl->addConst(keyName, valExpr); //-V522
 
-        if(_token == ',') Lex();
+        if(_token == ',') {
+            if (!Lex()) return nullptr;
+        }
     }
 
     decl->setSpanEnd(_lex.currentPos());
-    Lex();
+    if (!Lex()) return nullptr;
 
     return decl;
 }
@@ -2019,45 +2303,57 @@ EnumDecl* SQParser::parseEnumStatement(bool global, SourceLoc globalStart)
 TryStatement* SQParser::parseTryCatchStatement()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
 
     SourceLoc start = _lex.tokenStart();
 
-    Consume(TK_TRY);
+    if (!Consume(TK_TRY)) return nullptr;
 
     checkBraceIndentationStyle();
     Statement *t = parseStatement();
+    if (_ctx.hasError()) return nullptr;
 
     TryStatement *tryStmt = newNode<TryStatement>(start, arena(), t);
 
     bool sawCatchAll = false;
     do {
         Expect(TK_CATCH);
-        if (sawCatchAll)
-            throwError("a catch-all clause '(e)' must be the last catch");
+        if (_ctx.hasError()) return nullptr;
+        if (sawCatchAll) {
+            reportError("a catch-all clause '(e)' must be the last catch");
+            return nullptr;
+        }
 
         Expect('(');
+        if (_ctx.hasError()) return nullptr;
         // catch (Type var) when a second identifier follows; catch (var) is the catch-all.
         Id *first = (Id *)Expect(TK_IDENTIFIER);
+        if (_ctx.hasError()) return nullptr;
         Id *type = nullptr;
         Id *exid = nullptr;
         if (_token == TK_IDENTIFIER) {
             type = first;
             exid = (Id *)Expect(TK_IDENTIFIER);
+            if (_ctx.hasError()) return nullptr;
         }
         else {
             exid = first;
             sawCatchAll = true;
         }
         Expect(')');
+        if (_ctx.hasError()) return nullptr;
 
         if (type) {
             for (auto &c : tryStmt->catches())
-                if (c.type && strcmp(c.type->name(), type->name()) == 0)
-                    throwError("duplicate catch type '%s'", type->name());
+                if (c.type && strcmp(c.type->name(), type->name()) == 0) {
+                    reportError("duplicate catch type '%s'", type->name());
+                    return nullptr;
+                }
         }
 
         checkBraceIndentationStyle();
         Statement *body = parseStatement();
+        if (_ctx.hasError()) return nullptr;
         tryStmt->addCatch(type, exid, body);
     } while (_token == TK_CATCH);
 
@@ -2078,7 +2374,7 @@ void SQParser::addExport(const char *name, SourceSpan span)
 {
     for (auto &e : _exports)
         if (strcmp(e.first, name) == 0)
-            throwError("duplicate export '%s'", name);
+            return reportError("duplicate export '%s'", name);
     _exports.push_back({ name, span });
 }
 
@@ -2090,17 +2386,22 @@ void SQParser::addExport(Id *nameId)
 Statement* SQParser::parseExportStatement()
 {
     SourceSpan exportSpan = _lex.tokenSpan();
-    Lex();
+    if (!Lex()) return nullptr;
 
     switch (_token) {
     case TK_LET:
     case TK_LOCAL: {
         Decl *d = parseLocalDeclStatement();
+        if (_ctx.hasError()) return nullptr;
         if (d->op() == TO_VAR) {
             addExport(d->asVarDecl()->nameId());
+            if (_ctx.hasError()) return nullptr;
         } else {
             for (VarDecl *v : static_cast<DeclGroup *>(d)->declarations())
+            {
                 addExport(v->nameId());
+                if (_ctx.hasError()) return nullptr;
+            }
         }
         return d;
     }
@@ -2109,33 +2410,43 @@ Statement* SQParser::parseExportStatement()
         SourceLoc start = _lex.tokenStart();
         bool isAsync = _token == TK_ASYNC;
         if (isAsync) {
-            Lex();
-            if (_token != TK_FUNCTION)
-                throwError("expected function");
+            if (!Lex()) return nullptr;
+            if (_token != TK_FUNCTION) {
+                reportError("expected function");
+                return nullptr;
+            }
         }
         Decl *d = parseLocalFunctionExprStmt(false, start, isAsync);
+        if (_ctx.hasError()) return nullptr;
         addExport(d->asVarDecl()->nameId());
+        if (_ctx.hasError()) return nullptr;
         return d;
     }
     case TK_CLASS: {
         Decl *d = parseLocalClassExprStmt(false, _lex.tokenStart());
+        if (_ctx.hasError()) return nullptr;
         addExport(d->asVarDecl()->nameId());
+        if (_ctx.hasError()) return nullptr;
         return d;
     }
     case TK_CONST: {
         ConstDecl *d = parseConstStatement(false);
+        if (_ctx.hasError()) return nullptr;
         addExport(d->name(), d->sourceSpan());
+        if (_ctx.hasError()) return nullptr;
         return d;
     }
     case TK_ENUM: {
         EnumDecl *d = parseEnumStatement(false);
+        if (_ctx.hasError()) return nullptr;
         addExport(d->name(), d->sourceSpan());
+        if (_ctx.hasError()) return nullptr;
         return d;
     }
     default:
-        throwError("export can be applied to let, local, function, class, const and enum only");
+        reportError("export can be applied to let, local, function, class, const and enum only");
+        return nullptr;
     }
-    return nullptr;
 }
 
 void SQParser::appendExportReturn(RootBlock *root)
@@ -2144,7 +2455,7 @@ void SQParser::appendExportReturn(RootBlock *root)
         return;
 
     if (_rootReturn)
-        _ctx.throwError(_rootReturn, "module uses 'export'. it cannot also return a value at top level");
+        return _ctx.reportError(_rootReturn, "module uses 'export'. it cannot also return a value at top level");
 
     SourceLoc end = _lex.currentPos();
     TableExpr *table = newNode<TableExpr>(arena(), end);
@@ -2162,7 +2473,7 @@ SQParser::FuncAttrFlagsType SQParser::ParseFunctionAttributes() {
     if (_token != '[')
         return 0;
 
-    Lex();
+    if (!Lex()) return 0;
 
     FuncAttrFlagsType attrVal = 0;
     while (_token != ']') {
@@ -2173,23 +2484,27 @@ SQParser::FuncAttrFlagsType SQParser::ParseFunctionAttributes() {
             } else if (strcmp(_lex._svalue, "nodiscard")==0) {
                 flag = FATTR_NODISCARD;
             } else {
-                throwError("expected 'valid attribute name'");
+                reportError("expected 'valid attribute name'");
+                return 0;
             }
             if (attrVal & flag) {
-                throwError("duplicate attribute '%s'", _lex._svalue);
+                reportError("duplicate attribute '%s'", _lex._svalue);
+                return 0;
             }
             attrVal |= flag;
         } else {
-            throwError("expected 'attribute name'");
+            reportError("expected 'attribute name'");
+            return 0;
         }
 
-        Lex();
+        if (!Lex()) return 0;
         if (_token == ',') {
-            Lex();
+            if (!Lex()) return 0;
         }
     }
 
     Expect(']');
+    if (_ctx.hasError()) return 0;
     return attrVal;
 }
 
@@ -2197,13 +2512,18 @@ SQParser::FuncAttrFlagsType SQParser::ParseFunctionAttributes() {
 FunctionExpr* SQParser::FunctionExp(bool lambda)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     SourceLoc start = _lex.tokenStart();
-    Lex();
+    if (!Lex()) return nullptr;
     FuncAttrFlagsType attr = ParseFunctionAttributes();
+    if (_ctx.hasError()) return nullptr;
     Id *funcName = (_token == TK_IDENTIFIER) ? (Id *)Expect(TK_IDENTIFIER) : generateSurrogateFunctionName();
+    if (_ctx.hasError()) return nullptr;
     Expect('(');
+    if (_ctx.hasError()) return nullptr;
 
     FunctionExpr *f = CreateFunction(start, funcName, lambda);
+    if (_ctx.hasError()) return nullptr;
     f->setPure(attr & FATTR_PURE);
     f->setNodiscard(attr & FATTR_NODISCARD);
 
@@ -2214,17 +2534,22 @@ FunctionExpr* SQParser::FunctionExp(bool lambda)
 ClassExpr* SQParser::ClassExp(SourceLoc classStart, Expr *key)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     Expr *baseExpr = NULL;
     if (_token == '(') {
-      Lex();
+      if (!Lex()) return nullptr;
       baseExpr = Expression(SQE_RVALUE);
+      if (_ctx.hasError()) return nullptr;
       Expect(')');
+      if (_ctx.hasError()) return nullptr;
     }
     checkBraceIndentationStyle();
     Expect('{');
+    if (_ctx.hasError()) return nullptr;
     ClassExpr *d = newNode<ClassExpr>(arena(), classStart, key, baseExpr);
     _docObjectStack.push_back(&d->docObject);
     ParseTableOrClass(d, ';','}');
+    if (_ctx.hasError()) return nullptr;
     _docObjectStack.pop_back();
     return d;
 }
@@ -2233,9 +2558,11 @@ ClassExpr* SQParser::ClassExp(SourceLoc classStart, Expr *key)
 Expr* SQParser::DeleteExpr()
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     SourceLoc opStart = _lex.tokenStart();
-    Consume(TK_DELETE);
+    if (!Consume(TK_DELETE)) return nullptr;
     Expr *arg = PrefixedExpr();
+    if (_ctx.hasError()) return nullptr;
     return newNode<UnExpr>(TO_DELETE, opStart, arg);
 }
 
@@ -2243,10 +2570,12 @@ Expr* SQParser::DeleteExpr()
 Expr* SQParser::PrefixIncDec(SQInteger token)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     SourceLoc opStart = _lex.tokenStart();
     SQInteger diff = (token==TK_MINUSMINUS) ? -1 : 1;
-    Lex();
+    if (!Lex()) return nullptr;
     Expr *arg = PrefixedExpr();
+    if (_ctx.hasError()) return nullptr;
     return newNode<IncExpr>(arg, diff, IF_PREFIX, opStart);
 }
 
@@ -2259,15 +2588,17 @@ static bool can_be_type_name(int token)
 unsigned SQParser::parseTypeMask(bool eol_breaks_type_parsing)
 {
     unsigned typeMask = 0;
-    Lex();
+    if (!Lex()) return 0;
     bool requireParen = false;
     if (_token == '(') {
         requireParen = true;
-        Lex();
+        if (!Lex()) return 0;
     }
 
-    if (!can_be_type_name(_token))
-        throwError("expected 'TYPE_NAME'");
+    if (!can_be_type_name(_token)) {
+        reportError("expected 'TYPE_NAME'");
+        return 0;
+    }
 
     while (can_be_type_name(_token)) {
         const char* suggestion = nullptr;
@@ -2281,28 +2612,38 @@ unsigned SQParser::parseTypeMask(bool eol_breaks_type_parsing)
 
         bool found = sq_type_string_to_mask(name, currentMask, suggestion);
         if (!found) {
-           if (suggestion)
-               throwError("Invalid type name '%s', did you mean '%s'?", name, suggestion);
+           if (suggestion) {
+               reportError("Invalid type name '%s', did you mean '%s'?", name, suggestion);
+               return 0;
+           }
            else
-               throwError("Invalid type name '%s'", name);
+           {
+               reportError("Invalid type name '%s'", name);
+               return 0;
+           }
         }
         typeMask |= currentMask;
-        Lex();
+        if (!Lex()) return 0;
 
         if (_lex._prevtoken == '\n' && eol_breaks_type_parsing && !requireParen)
             break;
 
-        if (_token == '|')
-            Lex();
+        if (_token == '|') {
+            if (!Lex()) return 0;
+        }
         else
             break;
 
-        if (!can_be_type_name(_token))
-            throwError("expected 'TYPE_NAME'");
+        if (!can_be_type_name(_token)) {
+            reportError("expected 'TYPE_NAME'");
+            return 0;
+        }
     }
 
-    if (requireParen)
+    if (requireParen) {
         Expect(')');
+        if (_ctx.hasError()) return 0;
+    }
 
     return typeMask;
 }
@@ -2311,6 +2652,7 @@ unsigned SQParser::parseTypeMask(bool eol_breaks_type_parsing)
 FunctionExpr* SQParser::CreateFunction(SourceLoc start, Id *name, bool lambda, bool ctor)
 {
     NestingChecker nc(this);
+    if (_ctx.hasError()) return nullptr;
     FunctionExpr *f = ctor ? newNode<FunctionExpr>(arena(), start, name->name()) : newNode<FunctionExpr>(arena(), start, name);
 
     SQInteger defparams = 0;
@@ -2321,15 +2663,22 @@ FunctionExpr* SQParser::CreateFunction(SourceLoc start, Id *name, bool lambda, b
         SourceSpan paramSpan = _lex.tokenSpan();
         if (_token == TK_VARPARAMS) {
             if(defparams > 0)
-                throwError("function with default parameters cannot have variable number of parameters");
+            {
+                reportError("function with default parameters cannot have variable number of parameters");
+                return nullptr;
+            }
             f->addParameter(paramSpan, "vargv");
             f->setVararg(true);
             params.back()->setVararg();
-            Lex();
+            if (!Lex()) return nullptr;
             unsigned typeMask = _token == ':' ? parseTypeMask(false) : ~0u;
+            if (_ctx.hasError()) return nullptr;
             params.back()->setTypeMask(typeMask);
             if(_token != ')')
-                throwError("expected ')'");
+            {
+                reportError("expected ')'");
+                return nullptr;
+            }
             break;
         }
         else {
@@ -2341,13 +2690,16 @@ FunctionExpr* SQParser::CreateFunction(SourceLoc start, Id *name, bool lambda, b
                 snprintf(buf, maxLen, "@arg%d", int(params.size() + 1));
                 Id *surrogateName = newId(buf);
 
-                Lex(); // skip '{' or '['
+                if (!Lex()) return nullptr; // skip '{' or '['
                 DestructuringDecl *destrDecl = newNode<DestructuringDecl>(arena(), keywordStart, destructurer == '{' ? DT_TABLE : DT_ARRAY);
                 destrDecl->setExpression(surrogateName);
 
                 parseDestructuringFields(destrDecl);
+                if (_ctx.hasError()) return nullptr;
 
                 Expect(destructurer == '{' ? '}' : ']');
+                if (_ctx.hasError()) return nullptr;
+                if (_ctx.hasError()) return nullptr;
                 surrogateName->setSpanEnd(_prevTokEnd);
                 destrDecl->setSpanEnd(_prevTokEnd);
                 f->addParameter(surrogateName->sourceSpan(), surrogateName->name(), nullptr);
@@ -2358,16 +2710,21 @@ FunctionExpr* SQParser::CreateFunction(SourceLoc start, Id *name, bool lambda, b
             }
             else {
                 Id *paramname = (Id *)Expect(TK_IDENTIFIER);
+                if (_ctx.hasError()) return nullptr;
                 unsigned typeMask = _token == ':' ? parseTypeMask(false) : ~0u;
+                if (_ctx.hasError()) return nullptr;
                 Expr *defVal = NULL;
                 if (_token == '=') {
-                    Lex();
+                    if (!Lex()) return nullptr;
                     defVal = Expression(SQE_RVALUE);
+                    if (_ctx.hasError()) return nullptr;
                     defparams++;
                 }
                 else {
-                    if (defparams > 0)
-                        throwError("expected '='");
+                    if (defparams > 0) {
+                        reportError("expected '='");
+                        return nullptr;
+                    }
                 }
 
                 // Use Id's span for parameter name span
@@ -2376,14 +2733,21 @@ FunctionExpr* SQParser::CreateFunction(SourceLoc start, Id *name, bool lambda, b
                 p->setTypeMask(typeMask);
             }
 
-            if(_token == ',') Lex();
+            if(_token == ',') {
+                if (!Lex()) return nullptr;
+            }
             else if(_token != ')')
-                throwError("expected ') or ,'");
+            {
+                reportError("expected ') or ,'");
+                return nullptr;
+            }
         }
     }
 
     Expect(')');
+    if (_ctx.hasError()) return nullptr;
     unsigned resultTypeMask = _token == ':' ? parseTypeMask(false) : ~0u;
+    if (_ctx.hasError()) return nullptr;
 
     Block *body = NULL;
 
@@ -2391,6 +2755,7 @@ FunctionExpr* SQParser::CreateFunction(SourceLoc start, Id *name, bool lambda, b
 
     if (lambda) {
         Expr *expr = Expression(SQE_REGULAR);
+        if (_ctx.hasError()) return nullptr;
         SourceSpan exprSpan = expr->sourceSpan();
         // For lambda, use expression span as the synthetic "return" span
         ReturnStatement *retStmt = newNode<ReturnStatement>(exprSpan, expr);
@@ -2400,10 +2765,13 @@ FunctionExpr* SQParser::CreateFunction(SourceLoc start, Id *name, bool lambda, b
         body->setSpanEnd(exprSpan.end);
     }
     else {
-        if (_token != '{')
-            throwError("expected '{'");
+        if (_token != '{') {
+            reportError("expected '{'");
+            return nullptr;
+        }
         checkBraceIndentationStyle();
         body = (Block *)parseStatement(false);
+        if (_ctx.hasError()) return nullptr;
     }
 
     _docObjectStack.pop_back();
@@ -2429,17 +2797,21 @@ ImportStmt* SQParser::parseImportStatement()
 
     if (strcmp(keyword, "from") == 0) {
         // from "module" import x, y, z
-        Lex();
+        if (!Lex()) return nullptr;
 
-        if (_token != TK_STRING_LITERAL)
-            throwError("expected 'module name'");
+        if (_token != TK_STRING_LITERAL) {
+            reportError("expected 'module name'");
+            return nullptr;
+        }
 
         const char *moduleName = copyString(_lex._svalue);
-        Lex();
+        if (!Lex()) return nullptr;
 
-        if (_token != TK_IDENTIFIER || strcmp(_lex._svalue, "import") != 0)
-            throwError("expected 'import'");
-        Lex();
+        if (_token != TK_IDENTIFIER || strcmp(_lex._svalue, "import") != 0) {
+            reportError("expected 'import'");
+            return nullptr;
+        }
+        if (!Lex()) return nullptr;
 
         importStmt = newNode<ImportStmt>(arena(), start, moduleName, nullptr);
         importStmt->nameCol = _lex.tokenStart().column;
@@ -2449,8 +2821,10 @@ ImportStmt* SQParser::parseImportStatement()
         do {
             SQModuleImportSlot slot{};
 
-            if (_token != '*' && _token != TK_IDENTIFIER)
-                throwError("expected 'identifier or *'");
+            if (_token != '*' && _token != TK_IDENTIFIER) {
+                reportError("expected 'identifier or *'");
+                return nullptr;
+            }
 
             bool isWildcard = (_token == '*');
 
@@ -2458,47 +2832,56 @@ ImportStmt* SQParser::parseImportStatement()
             SourceLoc slotLoc = _lex.tokenStart();
             slot.line = slotLoc.line;
             slot.column = slotLoc.column;
-            Lex();
+            if (!Lex()) return nullptr;
 
             // Check for an alias
             if (_token == TK_IDENTIFIER && strcmp(_lex._svalue, "as") == 0) {
-                Lex();
-                if (_token != TK_IDENTIFIER)
-                    throwError("expected 'identifier'");
-                if (isWildcard)
-                    throwError("cannot rename *");
+                if (!Lex()) return nullptr;
+                if (_token != TK_IDENTIFIER) {
+                    reportError("expected 'identifier'");
+                    return nullptr;
+                }
+                if (isWildcard) {
+                    reportError("cannot rename *");
+                    return nullptr;
+                }
                 slot.alias = copyString(_lex._svalue);
-                Lex();
+                if (!Lex()) return nullptr;
             }
 
             importStmt->slots.push_back(slot);
 
-            if (_token == ',')
-                Lex();
+            if (_token == ',') {
+                if (!Lex()) return nullptr;
+            }
             else
                 break;
         } while (true);
 
     } else if (strcmp(keyword, "import") == 0) {
         // import "module" [as alias]
-        Lex();
+        if (!Lex()) return nullptr;
 
-        if (_token != TK_STRING_LITERAL)
-            throwError("expected 'module name string'");
+        if (_token != TK_STRING_LITERAL) {
+            reportError("expected 'module name string'");
+            return nullptr;
+        }
 
         const char *moduleName = copyString(_lex._svalue);
         int32_t nameCol = _lex.tokenStart().column;
         int32_t aliasCol = nameCol;
-        Lex();
+        if (!Lex()) return nullptr;
 
         const char *moduleAlias = nullptr;
         if (_token == TK_IDENTIFIER && strcmp(_lex._svalue, "as") == 0) {
-            Lex();
-            if (_token != TK_IDENTIFIER)
-                throwError("expected 'identifier'");
+            if (!Lex()) return nullptr;
+            if (_token != TK_IDENTIFIER) {
+                reportError("expected 'identifier'");
+                return nullptr;
+            }
             moduleAlias = copyString(_lex._svalue);
             aliasCol = _lex.tokenStart().column;
-            Lex();
+            if (!Lex()) return nullptr;
         }
 
         importStmt = newNode<ImportStmt>(arena(), start, moduleName, moduleAlias);

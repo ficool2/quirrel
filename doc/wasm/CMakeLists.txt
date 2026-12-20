@@ -14,11 +14,9 @@ set(CMAKE_CXX_STANDARD 17)
 # which is the honest answer for a sandbox.
 add_compile_definitions(_SQ64 SQ_VAR_TRACE_ENABLED=0 SQ_WATCHDOG_ENABLED=1 SQ_SYSTEM_STUBS=0)
 
-# Exceptions everywhere, not only in the compiler as the library build has it:
-# mixing the two models in one wasm link is not worth the kilobytes it saves.
 # -Wnontrivial-memcall fires on the VM's own containers, which move SQObjectPtr as
 # raw bytes on purpose; silenced so a warning that does matter is not buried.
-add_compile_options(-O2 -fno-rtti -fexceptions -fno-strict-aliasing
+add_compile_options(-O2 -fno-rtti -fno-exceptions -fno-strict-aliasing
                     -Wno-unused-parameter -Wno-missing-field-initializers -Wno-nontrivial-memcall)
 
 add_subdirectory("${QUIRREL}/squirrel" squirrel)
@@ -48,7 +46,7 @@ target_link_libraries(quirrel sqmodules sqstdlib quirrel-compiler squirrel)
 # -O2 has to be repeated here: emcc optimizes the generated JS and runs wasm-opt at
 # link time, and without it the output is half again as large.
 target_link_options(quirrel PRIVATE
-  -O2 -fexceptions
+  -O2 -fno-exceptions
   -sMODULARIZE=1 -sEXPORT_NAME=QuirrelVM
   -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=33554432 -sSTACK_SIZE=8388608
   -sEXPORTED_FUNCTIONS=_quirrel_eval,_quirrel_version

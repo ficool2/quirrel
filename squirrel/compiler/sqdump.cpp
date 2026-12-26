@@ -89,11 +89,23 @@ void DumpInstructions(const StreamCB &stream, SQLineInfosHeader *lineinfos, int 
 {
     SQInt32 n = 0;
     int lineHint = 0;
+    bool isHint = false;
     for (int i = 0; i < i_count; i++) {
         const SQInstruction &inst = ii[i];
         bool isStepPoint = false;
         char curInstr = instruction_index == i ? '>' : ' ';
         SQInteger line = SQFunctionProto::GetLine(lineinfos, nlineinfos, i, &lineHint, &isStepPoint);
+
+        if (isHint) {
+            streamprintf(stream, "[line%c%03d]%c[op %03d] HINT (0x%" PRIx64 ")\n", isStepPoint ? '-' : ' ', (SQInt32)line, curInstr, (SQInt32)n,
+                GetUInt64FromPtr(ii + i));
+            isHint = false;
+            n++;
+            continue;
+        }
+
+        isHint = inst.op == _OP_SET_LITERAL || inst.op == _OP_GET_LITERAL;
+
         if (inst.op == _OP_LOAD || inst.op == _OP_DLOAD || inst.op == _OP_PREPCALLK || inst.op == _OP_GETK) {
             SQInteger lidx = inst._arg1;
             streamprintf(stream, "[line%c%03d]%c[op %03d] %15s %d ", isStepPoint ? '-' : ' ', (SQInt32)line, curInstr, (SQInt32)n,
@@ -138,10 +150,7 @@ void DumpInstructions(const StreamCB &stream, SQLineInfosHeader *lineinfos, int 
                     g_InstrDesc[inst.op].name, inst._arg0, inst._farg1, inst._arg2, inst._arg3);
             else
             {
-                if (i > 0 && (ii[i - 1].op == _OP_SET_LITERAL || ii[i - 1].op == _OP_GET_LITERAL))
-                    streamprintf(stream, "[line%c%03d]%c[op %03d] HINT (0x%" PRIx64 ")", isStepPoint ? '-' : ' ', (SQInt32)line, curInstr, (SQInt32)n,
-                        GetUInt64FromPtr(ii + i));
-                else if (inst.op < sizeof(g_InstrDesc) / sizeof(g_InstrDesc[0]))
+                if (inst.op < sizeof(g_InstrDesc) / sizeof(g_InstrDesc[0]))
                     streamprintf(stream, "[line%c%03d]%c[op %03d] %15s %d %d %d %d", isStepPoint ? '-' : ' ', (SQInt32)line, curInstr, (SQInt32)n,
                         g_InstrDesc[inst.op].name, inst._arg0, inst._arg1, inst._arg2, inst._arg3);
                 else

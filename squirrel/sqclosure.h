@@ -157,7 +157,7 @@ private:
     SQNativeClosure(SQSharedState *ss,SQFUNCTION func) :
       _docstring_id(0), _purefunction(false), _nodiscard(false), _isfastcall(false), _typecheck(ss->_alloc_ctx)
     {
-      _function=func;INIT_CHAIN();ADD_TO_CHAIN(&_ss(this)->_gc_chain,this); _env = NULL;
+      _function=func;_directfn=NULL;_payload=NULL;INIT_CHAIN();ADD_TO_CHAIN(&_ss(this)->_gc_chain,this); _env = NULL;
     }
 public:
     static SQNativeClosure *Create(SQSharedState *ss,SQFUNCTION func,SQInteger nouters)
@@ -179,6 +179,9 @@ public:
         ret->_name = _name;
         ret->_signature = _signature;
         _COPY_VECTOR(ret->_outervalues,_outervalues,_noutervalues);
+        ret->_directfn = _directfn;
+        memcpy(ret->_payloadstorage, _payloadstorage, sizeof(_payloadstorage));
+        ret->_payload = _payload == _payloadstorage ? ret->_payloadstorage : _payload;
         ret->_result_type_mask = _result_type_mask;
         ret->_typecheck.copy(_typecheck);
         ret->_nparamscheck = _nparamscheck;
@@ -221,6 +224,9 @@ public:
     SQObjectPtr *_outervalues;
     SQWeakRef *_env;
     SQFUNCTION _function;
+    SQDIRECTFN _directfn;
+    const void *_payload;
+    SQUserPointer _payloadstorage[SQ_DIRECT_PAYLOAD_SIZE / sizeof(SQUserPointer)];
     SQObjectPtr _name;
     SQObjectPtr _signature;
 };

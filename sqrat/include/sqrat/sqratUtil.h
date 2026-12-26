@@ -186,6 +186,21 @@ SQInteger ImplaceFreeReleaseHook(HSQUIRRELVM, SQUserPointer p, SQInteger)
   return 1;
 }
 
+template<class Func>
+void PushDirectClosure(HSQUIRRELVM vm, const Func &func, SQDIRECTFN thunk)
+{
+  if constexpr (SQRAT_STD::is_trivially_copyable<Func>::value && sizeof(Func) <= SQ_DIRECT_PAYLOAD_SIZE && alignof(Func) <= 8)
+  {
+    sq_newdirectclosure(vm, thunk, &func, sizeof(Func));
+  }
+  else
+  {
+    new (sq_newuserdata(vm, sizeof(Func))) Func(func);
+    sq_setreleasehook(vm, -1, ImplaceFreeReleaseHook<Func>);
+    sq_newdirectclosure(vm, thunk, nullptr, 0);
+  }
+}
+
 template<class T, class = void> struct Var;
 
 // utilities for manipulations with variadic templates arguments

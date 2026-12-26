@@ -93,6 +93,8 @@ namespace SQCompilation
 
 #define SQ_HAS_INSTANCE_EXT 1
 
+#define SQ_DIRECT_PAYLOAD_SIZE 32
+
 #define _RT_MASK 0x00FFFFFF
 #define _RAW_TYPE(type) ((type)&_RT_MASK)
 
@@ -195,6 +197,7 @@ typedef struct SQVM* HSQUIRRELVM;
 typedef SQObject HSQOBJECT;
 typedef SQMemberHandle HSQMEMBERHANDLE;
 typedef SQInteger (*SQFUNCTION)(HSQUIRRELVM);
+typedef SQInteger (*SQDIRECTFN)(HSQUIRRELVM, const HSQOBJECT *args, const void *payload);
 typedef SQInteger (*SQRELEASEHOOK)(HSQUIRRELVM vm,SQUserPointer,SQInteger size);
 typedef void (*SQCOMPILERERROR)(HSQUIRRELVM,SQMessageSeverity /*severity*/,const char * /*desc*/,const char * /*source*/,SQInteger /*line*/,SQInteger /*column*/, const char * /*extra info*/);
 typedef void (*SQPRINTFUNCTION)(HSQUIRRELVM,const char * ,...);
@@ -344,6 +347,7 @@ SQUIRREL_API void sq_newarray(HSQUIRRELVM v,SQInteger size);
 // Native reflection then rebuilds reduced metadata from closure fields.
 SQUIRREL_API SQRESULT sq_new_closure_slot_from_decl_string(HSQUIRRELVM v, SQFUNCTION func, SQUnsignedInteger nfreevars, const char *function_decl, const char *docstring);
 SQUIRREL_API void sq_newclosure(HSQUIRRELVM v,SQFUNCTION func,SQUnsignedInteger nfreevars);
+SQUIRREL_API SQRESULT sq_newdirectclosure(HSQUIRRELVM v, SQDIRECTFN func, const void *payload, SQInteger size);
 SQUIRREL_API SQRESULT sq_setparamscheck(HSQUIRRELVM v,SQInteger nparamscheck,const char *typemask);
 SQUIRREL_API SQRESULT sq_bindenv(HSQUIRRELVM v,SQInteger idx);
 SQUIRREL_API void sq_pushstring(HSQUIRRELVM v,const char *s,SQInteger len);
@@ -388,6 +392,8 @@ SQUIRREL_API SQRESULT sq_setobjectdocstring(HSQUIRRELVM v, const HSQOBJECT *obj,
 SQUIRREL_API SQRESULT sq_setinstanceup(HSQUIRRELVM v, SQInteger idx, SQUserPointer p);
 SQUIRREL_API SQRESULT sq_setinstanceext(HSQUIRRELVM v, SQInteger idx, const HSQOBJECT *table);
 SQUIRREL_API SQRESULT sq_registerproperty(HSQUIRRELVM v, SQInteger classidx, const char *name, const HSQOBJECT *getter, const HSQOBJECT *setter);
+SQUIRREL_API SQUserPointer sq_pushinlineinstance(HSQUIRRELVM v, const HSQOBJECT *cls, SQRELEASEHOOK hook);
+SQUIRREL_API SQRESULT sq_obj_getinstanceuptag(const HSQOBJECT *obj, SQUserPointer *p, SQUserPointer *typetag);
 SQUIRREL_API SQRESULT sq_getinstanceup(HSQUIRRELVM v, SQInteger idx, SQUserPointer *p,SQUserPointer typetag);
 SQUIRREL_API SQRESULT sq_setclassudsize(HSQUIRRELVM v, SQInteger idx, SQInteger udsize);
 SQUIRREL_API SQRESULT sq_newclass(HSQUIRRELVM v,SQBool hasbase);

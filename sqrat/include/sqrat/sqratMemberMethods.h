@@ -42,19 +42,16 @@ struct SqMemberThunkGen;
 template<class C, class MemberFunc, class R, class... A>
 struct SqMemberThunkGen<C, MemberFunc, R(A...)>
 {
-  static SQInteger Func(HSQUIRRELVM vm)
+  static SQInteger Func(HSQUIRRELVM vm, const HSQOBJECT *args, const void *payload)
   {
-    SQRAT_ASSERT(sq_gettop(vm) == 2 + sizeof...(A)); // CallNative validates; extra guard
+    SQRAT_ASSERT(sq_gettop(vm) == 1 + sizeof...(A)); // CallNative validates; extra guard
 
     if (!vargs::check_var_types<A...>(vm, 2))
       return SQ_ERROR;
 
-    MemberFunc *methodPtr;
-    sq_getuserdata(vm, -1, (SQUserPointer *)&methodPtr, NULL);
+    const MemberFunc *methodPtr = static_cast<const MemberFunc *>(payload);
 
-    HSQOBJECT selfObj;
-    sq_getstackobj(vm, 1, &selfObj);
-    C *ptr = ClassType<C>::GetInstanceFromObj(selfObj);
+    C *ptr = ClassType<C>::GetInstanceFromObj(args[0]);
     if (!ptr)
       return ClassType<C>::ThrowSelfError(vm);
     auto vars = vargs::make_vars<A...>(vm, 2);
@@ -67,19 +64,16 @@ struct SqMemberThunkGen<C, MemberFunc, R(A...)>
 template<class C, class MemberFunc, class... A>
 struct SqMemberThunkGen<C, MemberFunc, void(A...)>
 {
-  static SQInteger Func(HSQUIRRELVM vm)
+  static SQInteger Func(HSQUIRRELVM vm, const HSQOBJECT *args, const void *payload)
   {
-    SQRAT_ASSERT(sq_gettop(vm) == 2 + sizeof...(A)); // CallNative validates; extra guard
+    SQRAT_ASSERT(sq_gettop(vm) == 1 + sizeof...(A)); // CallNative validates; extra guard
 
     if (!vargs::check_var_types<A...>(vm, 2))
       return SQ_ERROR;
 
-    MemberFunc *methodPtr;
-    sq_getuserdata(vm, -1, (SQUserPointer *)&methodPtr, NULL);
+    const MemberFunc *methodPtr = static_cast<const MemberFunc *>(payload);
 
-    HSQOBJECT selfObj;
-    sq_getstackobj(vm, 1, &selfObj);
-    C *ptr = ClassType<C>::GetInstanceFromObj(selfObj);
+    C *ptr = ClassType<C>::GetInstanceFromObj(args[0]);
     if (!ptr)
       return ClassType<C>::ThrowSelfError(vm);
     auto vars = vargs::make_vars<A...>(vm, 2);
@@ -93,7 +87,7 @@ struct SqMemberThunkGen<C, MemberFunc, void(A...)>
 //
 
 template<class C, class MemberFunc>
-SQFUNCTION SqMemberFunc()
+SQDIRECTFN SqMemberFunc()
 {
   return &SqMemberThunkGen<C, MemberFunc>::Func;
 }
@@ -104,17 +98,13 @@ SQFUNCTION SqMemberFunc()
 //
 
 template <class C, class V>
-inline SQInteger sqDefaultGet(HSQUIRRELVM vm) {
-    HSQOBJECT selfObj;
-    sq_getstackobj(vm, 1, &selfObj);
-    C* ptr = ClassType<C>::GetInstanceFromObj(selfObj);
+inline SQInteger sqDefaultGet(HSQUIRRELVM vm, const HSQOBJECT *args, const void *payload) {
+    C* ptr = ClassType<C>::GetInstanceFromObj(args[0]);
     if (!ptr)
       return ClassType<C>::ThrowSelfError(vm);
 
     typedef V C::*M;
-    M* memberPtr = NULL;
-    sq_getuserdata(vm, -1, (SQUserPointer*)&memberPtr, NULL); // Get Member...
-    M member = *memberPtr;
+    M member = *static_cast<const M*>(payload);
 
     PushVarR(vm, ptr->*member);
 
@@ -122,11 +112,9 @@ inline SQInteger sqDefaultGet(HSQUIRRELVM vm) {
 }
 
 template <class C, class V>
-inline SQInteger sqStaticGet(HSQUIRRELVM vm) {
+inline SQInteger sqStaticGet(HSQUIRRELVM vm, const HSQOBJECT *args, const void *payload) {
     typedef V *M;
-    M* memberPtr = NULL;
-    sq_getuserdata(vm, -1, (SQUserPointer*)&memberPtr, NULL); // Get Member...
-    M member = *memberPtr;
+    M member = *static_cast<const M*>(payload);
 
     PushVarR(vm, *member);
 
@@ -155,17 +143,13 @@ inline SQInteger sqVarGet(HSQUIRRELVM vm) {
 //
 
 template <class C, class V>
-inline SQInteger sqDefaultSet(HSQUIRRELVM vm) {
-    HSQOBJECT selfObj;
-    sq_getstackobj(vm, 1, &selfObj);
-    C* ptr = ClassType<C>::GetInstanceFromObj(selfObj);
+inline SQInteger sqDefaultSet(HSQUIRRELVM vm, const HSQOBJECT *args, const void *payload) {
+    C* ptr = ClassType<C>::GetInstanceFromObj(args[0]);
     if (!ptr)
       return ClassType<C>::ThrowSelfError(vm);
 
     typedef V C::*M;
-    M* memberPtr = NULL;
-    sq_getuserdata(vm, -1, (SQUserPointer*)&memberPtr, NULL); // Get Member...
-    M member = *memberPtr;
+    M member = *static_cast<const M*>(payload);
 
     if constexpr (SQRAT_STD::is_pointer_v<V> || SQRAT_STD::is_reference_v<V>) {
         ptr->*member = Var<V>(vm, 2).value;
@@ -177,11 +161,9 @@ inline SQInteger sqDefaultSet(HSQUIRRELVM vm) {
 }
 
 template <class C, class V>
-inline SQInteger sqStaticSet(HSQUIRRELVM vm) {
+inline SQInteger sqStaticSet(HSQUIRRELVM vm, const HSQOBJECT *args, const void *payload) {
     typedef V *M;
-    M* memberPtr = NULL;
-    sq_getuserdata(vm, -1, (SQUserPointer*)&memberPtr, NULL); // Get Member...
-    M member = *memberPtr;
+    M member = *static_cast<const M*>(payload);
 
     if constexpr (SQRAT_STD::is_pointer_v<V> || SQRAT_STD::is_reference_v<V>) {
         *member = Var<V>(vm, 2).value;

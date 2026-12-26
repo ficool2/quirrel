@@ -43,13 +43,12 @@ class SqThunkGen<Callable, void(Args...)>
 {
 public:
   template <SQInteger startIdx>
-  static SQInteger Func(HSQUIRRELVM vm)
+  static SQInteger Func(HSQUIRRELVM vm, const HSQOBJECT *args, const void *payload)
   {
     if (!vargs::check_var_types<Args...>(vm, startIdx))
       return SQ_ERROR;
 
-    Callable *method;
-    sq_getuserdata(vm, -1, (SQUserPointer *)&method, NULL);
+    const Callable *method = static_cast<const Callable *>(payload);
     auto vars = vargs::make_vars<Args...>(vm, startIdx);
     vargs::apply(*method, vars);
     return 0;
@@ -61,13 +60,12 @@ class SqThunkGen<Callable, R(Args...)>
 {
 public:
   template <SQInteger startIdx>
-  static SQInteger Func(HSQUIRRELVM vm)
+  static SQInteger Func(HSQUIRRELVM vm, const HSQOBJECT *args, const void *payload)
   {
     if (!vargs::check_var_types<Args...>(vm, startIdx))
       return SQ_ERROR;
 
-    Callable *method;
-    sq_getuserdata(vm, -1, (SQUserPointer *)&method, NULL);
+    const Callable *method = static_cast<const Callable *>(payload);
     auto vars = vargs::make_vars<Args...>(vm, startIdx);
     PushVar(vm, vargs::apply(*method, vars));
     return 1;
@@ -75,13 +73,13 @@ public:
 };
 
 template<class Callable>
-SQFUNCTION SqGlobalThunk()
+SQDIRECTFN SqGlobalThunk()
 {
   return &SqThunkGen<Callable>::template Func<2>;
 }
 
 template<class Callable>
-SQFUNCTION SqMemberGlobalThunk()
+SQDIRECTFN SqMemberGlobalThunk()
 {
   return &SqThunkGen<Callable>::template Func<1>;
 }

@@ -163,18 +163,14 @@ struct VarControlsValueLifeTime
   enum {value = 0};
 };
 
-template<class Callable> SQFUNCTION SqGlobalThunk();
+template<class Callable> SQDIRECTFN SqGlobalThunk();
 
 template<typename Func>
 struct Var<Func, SQRAT_STD::enable_if_t<is_callable_v<Func>>>
 {
   static void push(HSQUIRRELVM vm, const Func& value)
   {
-    SQFUNCTION funcThunk = SqGlobalThunk<Func>();
-    SQUserPointer funcPtr = sq_newuserdata(vm, sizeof(Func));
-    new (funcPtr) Func(value);
-    sq_setreleasehook(vm, -1, ImplaceFreeReleaseHook<Func>);
-    sq_newclosure(vm, funcThunk, 1);
+    PushDirectClosure(vm, value, SqGlobalThunk<Func>());
   }
 };
 

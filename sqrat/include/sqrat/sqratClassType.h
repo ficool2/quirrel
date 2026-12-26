@@ -39,11 +39,13 @@ namespace Sqrat
 typedef SQInteger (*COPYFUNC)(HSQUIRRELVM, SQInteger, const void*);
 
 
+template<class C> struct ClassData;
+
 // VM-independent type identity. Static storage, one per C++ type, lives forever.
-// Used as SQClass::_typetag. Carries the inheritance chain and cast function.
+// Used as SQClass::_typetag. Carries the inheritance chain and base offset.
 struct TypeTagBase {
     TypeTagBase* base = nullptr;
-    SQUserPointer (*castToBase)(SQUserPointer) = nullptr;
+    size_t baseOffset = 0;
     const char* className = nullptr; // set once during first registration
     bool hasDerived = false;
 
@@ -63,6 +65,9 @@ template<class C>
 struct TypeTag : TypeTagBase {
     static TypeTag instance;
     static TypeTag* get() { return &instance; }
+
+    const void* cachedRegistry = nullptr;
+    ClassData<C>* cachedData = nullptr;
 };
 template<class C> TypeTag<C> TypeTag<C>::instance;
 
@@ -79,6 +84,7 @@ struct ClassData {
     COPYFUNC copyFunc = nullptr;
     string className;
     InstancesMap<C>* instances = nullptr;
+    bool inlineCopy = false;
 
     // Static class name, set once during first registration. Same for all VMs.
     static string staticClassName;
@@ -113,7 +119,14 @@ struct SqratCleanup {
 
     template<class C>
     void add(ClassData<C>* cd) {
-        entries.push_back({cd, [](void* p) { delete static_cast<ClassData<C>*>(p); }});
+        entries.push_back({cd, [](void* p) {
+            TypeTag<C>* tag = TypeTag<C>::get();
+            if (tag->cachedData == p) {
+                tag->cachedRegistry = nullptr;
+                tag->cachedData = nullptr;
+            }
+            delete static_cast<ClassData<C>*>(p);
+        }});
     }
 
     static SQInteger release(HSQUIRRELVM, SQUserPointer ptr, SQInteger) {
@@ -160,9 +173,9 @@ struct SqratCleanup {
 // Iterative cast walk using TypeTagBase inheritance chain
 inline SQUserPointer CastToTarget(SQUserPointer ptr, TypeTagBase* actual, TypeTagBase* target) {
     while (actual != target) {
-        if (!actual || !actual->castToBase)
+        if (!actual || !actual->base)
             return nullptr;
-        ptr = actual->castToBase(ptr);
+        ptr = static_cast<char*>(ptr) + actual->baseOffset;
         actual = actual->base;
     }
     return ptr;
@@ -180,6 +193,10 @@ public:
         HSQOBJECT registry;
         sq_getregistrytableobj(vm, &registry);
 
+        TypeTag<C>* tag = TypeTag<C>::get();
+        if (tag->cachedRegistry == registry._unVal.pUserPointer)
+            return tag->cachedData;
+
         HSQOBJECT key;
         sq_resetobject(&key);
         key._type = OT_USERPOINTER;
@@ -190,6 +207,8 @@ public:
             return nullptr;
 
         ClassData<C> *ret = static_cast<ClassData<C>*>(result._unVal.pUserPointer);
+        tag->cachedRegistry = registry._unVal.pUserPointer;
+        tag->cachedData = ret;
         sq_poptop(vm);
         return ret;
     }
@@ -219,6 +238,8 @@ public:
         TypeTagBase* actualTag = nullptr;
         if (SQ_FAILED(sq_getobjtypetag(obj, (SQUserPointer*)&actualTag)))
             return false;
+        if (actualTag == TypeTag<C>::get())
+            return true;
         if (!TypeTagBase::isSqratTypeTag(actualTag))
             return false;
         for (TypeTagBase* t = actualTag; t; t = t->base)
@@ -303,6 +324,20 @@ public:
         if (!cd)
             return false;
 
+        if constexpr (SQRAT_STD::is_copy_constructible<C>::value) {
+            if (cd->inlineCopy) {
+                SQRELEASEHOOK hook = SQRAT_STD::is_trivially_destructible<C>::value ? nullptr : &DestructInline;
+
+                void* mem = sq_pushinlineinstance(vm, &cd->classObj, hook);
+                SQRAT_ASSERT(mem);
+                if (!mem)
+                    return false;
+
+                new (mem) C(value);
+                return true;
+            }
+        }
+
         sq_pushobject(vm, cd->classObj);
         if (SQ_FAILED(sq_createinstance(vm, -1))) {
             SQRAT_ASSERT(!"Failed to create class instance");
@@ -369,16 +404,15 @@ public:
             return nullptr;
 
         SQUserPointer ptr = nullptr;
-        if (SQ_FAILED(sq_obj_getinstanceup(&o, &ptr, TypeTag<C>::get())))
+        TypeTagBase *actualTag = nullptr;
+        if (SQ_FAILED(sq_obj_getinstanceuptag(&o, &ptr, (SQUserPointer *)&actualTag)))
             return nullptr;
 
-        if (!ptr)
-            return nullptr;  // unconstructed instance
+        if (actualTag != TypeTag<C>::get()) {
+            if (SQ_FAILED(sq_obj_getinstanceup(&o, &ptr, TypeTag<C>::get())))
+                return nullptr;
 
-        if (TypeTag<C>::get()->hasDerived) {
-            TypeTagBase *actualTag = nullptr;
-            sq_getobjtypetag(&o, (SQUserPointer *)&actualTag);
-            if (actualTag != TypeTag<C>::get()) {
+            if (ptr) {
                 ptr = CastToTarget(ptr, actualTag, TypeTag<C>::get());
                 SQRAT_ASSERT(ptr);
             }
@@ -425,6 +459,8 @@ public:
         TypeTagBase* actualTag = nullptr;
         if (SQ_FAILED(sq_getobjtypetag(&ho, (SQUserPointer*)&actualTag)))
             return false;
+        if (actualTag == TypeTag<C>::get())
+            return true;
         if (!TypeTagBase::isSqratTypeTag(actualTag))
             return false;
         for (TypeTagBase* t = actualTag; t; t = t->base)

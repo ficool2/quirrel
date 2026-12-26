@@ -438,16 +438,12 @@ public:
 
 protected:
     template<class Func>
-    void BindFunc(const char* name, Func func, SQFUNCTION func_thunk, SQInteger nparamscheck, bool staticVar = false, const char *docstring=nullptr)
+    void BindFunc(const char* name, Func func, SQDIRECTFN func_thunk, SQInteger nparamscheck, bool staticVar = false, const char *docstring=nullptr)
     {
       sq_pushobject(vm, GetObject());
       sq_pushstring(vm, name, -1);
 
-      SQUserPointer funcPtr = sq_newuserdata(vm, sizeof(func));
-      new (funcPtr) Func(func);
-      sq_setreleasehook(vm, -1, ImplaceFreeReleaseHook<Func>);
-
-      sq_newclosure(vm, func_thunk, 1);
+      PushDirectClosure(vm, func, func_thunk);
       if (nparamscheck > 0)
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_setparamscheck(vm, nparamscheck, nullptr)));
       SQRAT_VERIFY(SQ_SUCCEEDED(sq_setnativeclosurename(vm, -1, name)));
@@ -464,16 +460,12 @@ protected:
     }
 
     template<class Func>
-    void BindFunc(SQInteger index, Func func, SQFUNCTION func_thunk, SQInteger nparamscheck, bool staticVar = false, const char *docstring=nullptr)
+    void BindFunc(SQInteger index, Func func, SQDIRECTFN func_thunk, SQInteger nparamscheck, bool staticVar = false, const char *docstring=nullptr)
     {
       sq_pushobject(vm, GetObject());
       sq_pushinteger(vm, index);
 
-      SQUserPointer funcPtr = sq_newuserdata(vm, sizeof(func));
-      new (funcPtr) Func(func);
-      sq_setreleasehook(vm, -1, ImplaceFreeReleaseHook<Func>);
-
-      sq_newclosure(vm, func_thunk, 1);
+      PushDirectClosure(vm, func, func_thunk);
       if (nparamscheck > 0)
          SQRAT_VERIFY(SQ_SUCCEEDED(sq_setparamscheck(vm, nparamscheck, nullptr)));
       if (docstring)

@@ -1278,9 +1278,17 @@ exception_restore:
                     }
                     if (sq_type(STK(arg1)) == OT_NATIVECLOSURE) {
                         SQObjectPtr res;
+                        SYNC_IP();
+                        if (_nativeclosure(STK(arg1))->_directfn) {
+                            _GUARD(CallDirect(_nativeclosure(STK(arg1)), arg3, _stackbase+arg2, res, tgt0));
+                            RELOAD_STK();
+                            if (tgt0 != -1)
+                                _Swap(STK(tgt0), res);
+                            continue;
+                        }
+
                         bool suspend;
                         bool tailcall;
-                        SYNC_IP();
                         _GUARD(CallNative(_nativeclosure(STK(arg1)), arg3, _stackbase+arg2, res, tgt0, suspend, tailcall));
                         RELOAD_STK();
                         if(suspend){
@@ -2225,9 +2233,91 @@ void SQVM::CallDebugHook(SQInteger type,SQInteger forcedline)
     _debughook = true;
 }
 
-bool SQVM::CallNative(SQNativeClosure *nclosure, SQInteger nargs, SQInteger newbase, SQObjectPtr &retval, SQInt32 target,bool &suspend, bool &tailcall)
+static SQ_NOINLINE void RaiseParamCountError(SQVM *v, SQNativeClosure *nclosure, SQInteger nargs)
 {
     SQInteger nparamscheck = nclosure->_nparamscheck;
+    v->Raise_Error("wrong number of parameters passed to native closure '%s' (%d passed, %s%d required)",
+        sq_type(nclosure->_name) == OT_STRING ? _stringval(nclosure->_name) : "unknown",
+        (int)nargs, nparamscheck < 0 ? "at least " : "", (int)(nparamscheck < 0 ? -nparamscheck : nparamscheck));
+}
+
+inline bool SQVM::CheckNativeParamCount(SQNativeClosure *nclosure, SQInteger nargs)
+{
+    SQInteger nparamscheck = nclosure->_nparamscheck;
+    if (SQ_LIKELY(nparamscheck == nargs || nparamscheck == 0 || (nparamscheck < 0 && nargs >= -nparamscheck)))
+        return true;
+
+    RaiseParamCountError(this, nclosure, nargs);
+    return false;
+}
+
+inline bool SQVM::CallDirect(SQNativeClosure *nclosure, SQInteger nargs, SQInteger newbase, SQObjectPtr &retval, SQInt32 target)
+{
+    if (SQ_UNLIKELY(_nnativecalls + 1 > MAX_NATIVE_CALLS)) {
+        Raise_Error("Native stack overflow");
+        return false;
+    }
+
+    SQInteger newtop = newbase + nargs;
+    if (!CheckNativeParamCount(nclosure, nargs) || !CheckNativeParamTypes(nclosure, newbase, nargs) || !ReserveStack(newtop))
+        return false;
+
+    if (nclosure->_env)
+        _stack._vals[newbase] = nclosure->_env->_obj;
+
+    SQInteger savedBase = _stackbase, savedTop = _top;
+    _stackbase = newbase;
+    _top = newtop;
+    _nnativecalls++;
+
+    SQInteger ret;
+    if (SQ_UNLIKELY(_debughook && _debughook_native)) {
+        const char *nname = sq_type(nclosure->_name) == OT_STRING ? _stringval(nclosure->_name) : "unknown";
+
+        _debughook = false;
+        _debughook_native(this, 'n', NULL, 0, nname);
+        _debughook = true;
+
+        ret = nclosure->_directfn(this, &_stack._vals[newbase], nclosure->_payload);
+
+        if (_debughook_native) {
+            _debughook = false;
+            _debughook_native(this, 'N', NULL, 0, nname);
+            _debughook = true;
+        }
+    }
+    else {
+        ret = nclosure->_directfn(this, &_stack._vals[newbase], nclosure->_payload);
+    }
+
+    _nnativecalls--;
+    SQInteger pushedTop = _top;
+    _stackbase = savedBase;
+    _top = savedTop;
+    assert(ret != SQ_SUSPEND_FLAG && ret != SQ_TAILCALL_FLAG);
+
+    if (ret > 0)
+        retval = std::move(_stack._vals[pushedTop - 1]);
+    else
+        retval.Null();
+    for (SQInteger i = newtop; i < pushedTop; i++)
+        _stack._vals[i].Null();
+
+    if (SQ_UNLIKELY(ret < 0)) {
+        Raise_Error(_lasterror);
+        return false;
+    }
+    return CheckNativeResult(nclosure, sq_type(retval), target == -1);
+}
+
+bool SQVM::CallNative(SQNativeClosure *nclosure, SQInteger nargs, SQInteger newbase, SQObjectPtr &retval, SQInt32 target,bool &suspend, bool &tailcall)
+{
+    if (nclosure->_directfn) {
+        suspend = false;
+        tailcall = false;
+        return CallDirect(nclosure, nargs, newbase, retval, target);
+    }
+
     SQInteger newtop = newbase + nargs + nclosure->_noutervalues;
 
     if (_nnativecalls + 1 > MAX_NATIVE_CALLS) {
@@ -2235,21 +2325,8 @@ bool SQVM::CallNative(SQNativeClosure *nclosure, SQInteger nargs, SQInteger newb
         return false;
     }
 
-    if(nparamscheck && (((nparamscheck > 0) && (nparamscheck != nargs)) ||
-        ((nparamscheck < 0) && (nargs < (-nparamscheck)))))
-    {
-        if (nparamscheck > 0) {
-            Raise_Error("wrong number of parameters passed to native closure '%s' (%d passed, %d required)",
-                sq_type(nclosure->_name) == OT_STRING ? _stringval(nclosure->_name) : "unknown",
-                (int)nargs, (int)nparamscheck);
-        } else {
-            Raise_Error("wrong number of parameters passed to native closure '%s' (%d passed, at least %d required)",
-                sq_type(nclosure->_name) == OT_STRING ? _stringval(nclosure->_name) : "unknown",
-                (int)nargs, (int)-nparamscheck);
-        }
-
+    if (!CheckNativeParamCount(nclosure, nargs))
         return false;
-    }
 
     if(!CheckNativeParamTypes(nclosure, newbase, nargs))
         return false;
@@ -2521,8 +2598,14 @@ inline bool SQVM::CallAccessor(SQNativeClosure *accessor, const SQObjectPtr &sel
     if (val)
         Push(*val);
 
-    bool suspend, tailcall;
-    bool ok = CallNative(accessor, _top - base, base, res, -2, suspend, tailcall);
+    bool ok;
+    if (accessor->_directfn) {
+        ok = CallDirect(accessor, _top - base, base, res, -2);
+    }
+    else {
+        bool suspend, tailcall;
+        ok = CallNative(accessor, _top - base, base, res, -2, suspend, tailcall);
+    }
     Pop(_top - base);
 
     if (ok)

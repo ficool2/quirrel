@@ -410,6 +410,27 @@ SQRESULT sq_obj_getinstanceup(const HSQOBJECT *obj, SQUserPointer *p,
     return getinstanceup_impl(_instance(*obj), p, typetag);
 }
 
+SQUserPointer sq_pushinlineinstance(HSQUIRRELVM v, const HSQOBJECT *cls, SQRELEASEHOOK hook)
+{
+    if (sq_type(*cls) != OT_CLASS || _class(*cls)->_udsize <= 0)
+        return NULL;
+    SQInstance *inst = _class(*cls)->CreateInstance(v);
+    if (!inst)
+        return NULL;
+    inst->_hook = hook;
+    v->Push(SQObjectPtr(inst));
+    return inst->_userpointer;
+}
+
+SQRESULT sq_obj_getinstanceuptag(const HSQOBJECT *obj, SQUserPointer *p, SQUserPointer *typetag)
+{
+    if (obj->_type != OT_INSTANCE)
+        return SQ_ERROR;
+    *p = _instance(*obj)->_userpointer;
+    *typetag = _instance(*obj)->_class->_typetag;
+    return SQ_OK;
+}
+
 // Shared raw-set logic for sq_rawset and sq_obj_set(raw=true).
 // Does NOT check immutability - callers handle that with their own error reporting.
 static SQRESULT rawset_impl(HSQUIRRELVM v, const SQObjectPtr &self,
@@ -740,6 +761,29 @@ void sq_newclosure(HSQUIRRELVM v,SQFUNCTION func,SQUnsignedInteger nfreevars)
         v->Pop();
     }
     v->Push(SQObjectPtr(nc));
+}
+
+SQRESULT sq_newdirectclosure(HSQUIRRELVM v, SQDIRECTFN func, const void *payload, SQInteger size)
+{
+    if (payload && (size < 0 || size > SQ_DIRECT_PAYLOAD_SIZE))
+        return sq_throwerror(v, "the payload is too large");
+    if (!payload && sq_type(v->Top()) != OT_USERDATA)
+        return sq_throwerror(v, "expected a userdata payload");
+
+    SQNativeClosure *nc = SQNativeClosure::Create(_ss(v), NULL, payload ? 0 : 1);
+    nc->_nparamscheck = 0;
+    nc->_directfn = func;
+    if (payload) {
+        memcpy(nc->_payloadstorage, payload, size);
+        nc->_payload = nc->_payloadstorage;
+    }
+    else {
+        nc->_payload = _userdataval(v->Top());
+        nc->_outervalues[0] = v->Top();
+        v->Pop();
+    }
+    v->Push(SQObjectPtr(nc));
+    return SQ_OK;
 }
 
 SQRESULT sq_getclosureinfo(HSQUIRRELVM v,SQInteger idx,SQInteger *nparams,SQInteger *nfreevars)
@@ -2221,7 +2265,7 @@ SQRESULT sq_mark_fastcall_inplace(HSQUIRRELVM v, SQInteger idx)
         return SQ_ERROR;
     }
     SQNativeClosure *nc = _nativeclosure(o);
-    if (nc->_noutervalues != 0 || nc->_env != nullptr) {
+    if (nc->_noutervalues != 0 || nc->_env != nullptr || nc->_directfn) {
         v->Raise_Error("a native closure with free variables or a bound environment cannot be fastcall");
         return SQ_ERROR;
     }

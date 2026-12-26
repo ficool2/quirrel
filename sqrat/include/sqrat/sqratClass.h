@@ -271,6 +271,20 @@ public:
         return *this;
     }
 
+    /// SquirrelFunc without a call frame. It can't have free variables, suspend or tail call
+    Class& DirectSquirrelFunc(const char* name, SQFUNCTION func, SQInteger nparamscheck, const char *typemask=nullptr, const char *docstring=nullptr) {
+        sq_pushobject(vm, ClassType<C>::getClassData(vm)->classObj); //-V522
+        sq_pushstring(vm, name, -1);
+        SQRAT_VERIFY(SQ_SUCCEEDED(sq_newdirectclosure(vm, &CallSquirrelFunc, &func, sizeof(func))));
+        SQRAT_VERIFY(SQ_SUCCEEDED(sq_setparamscheck(vm, nparamscheck, typemask)));
+        SQRAT_VERIFY(SQ_SUCCEEDED(sq_setnativeclosurename(vm, -1, name)));
+        if (docstring)
+            SQRAT_VERIFY(SQ_SUCCEEDED(sq_setnativeclosuredocstring(vm, -1, docstring)));
+        SQRAT_VERIFY(SQ_SUCCEEDED(sq_newslot(vm, -3, false)));
+        sq_pop(vm, 1);
+        return *this;
+    }
+
     Class& SquirrelFuncDeclString(SQFUNCTION func, const char *function_decl,
                                   const char *docstring=nullptr, SQInteger nfreevars=0, const Object *freevars=nullptr) {
         sq_pushobject(vm, ClassType<C>::getClassData(vm)->classObj); //-V522
@@ -305,16 +319,12 @@ public:
 protected:
 
     template<class Func>
-    void BindFunc(const char* name, Func func, SQFUNCTION func_thunk, SQInteger nparamscheck, bool staticVar = false, const char *docstring=nullptr)
+    void BindFunc(const char* name, Func func, SQDIRECTFN func_thunk, SQInteger nparamscheck, bool staticVar = false, const char *docstring=nullptr)
     {
       sq_pushobject(vm, GetObject());
       sq_pushstring(vm, name, -1);
 
-      SQUserPointer funcPtr = sq_newuserdata(vm, sizeof(func));
-      new (funcPtr) Func(func);
-      sq_setreleasehook(vm, -1, ImplaceFreeReleaseHook<Func>);
-
-      sq_newclosure(vm, func_thunk, 1);
+      PushDirectClosure(vm, func, func_thunk);
       if (nparamscheck > 0)
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_setparamscheck(vm, nparamscheck, nullptr)));
       SQRAT_VERIFY(SQ_SUCCEEDED(sq_setnativeclosurename(vm, -1, name)));
@@ -328,6 +338,10 @@ protected:
 
       SQRAT_VERIFY(SQ_SUCCEEDED(sq_newslot(vm, -3, staticVar)));
       sq_pop(vm,1);
+    }
+
+    static SQInteger CallSquirrelFunc(HSQUIRRELVM vm, const HSQOBJECT *, const void *payload) {
+        return (*static_cast<const SQFUNCTION *>(payload))(vm);
     }
 
     static SQInteger ClassWeakref(HSQUIRRELVM vm) {
@@ -428,17 +442,13 @@ protected:
         sq_poptop(vm);
     }
 
-    inline void BindAccessor(const char* name, void* var, size_t varSize, SQFUNCTION func, HSQOBJECT table) {
+    inline void BindAccessor(const char* name, void* var, size_t varSize, SQDIRECTFN func, HSQOBJECT table) {
         // Push the get or set table
         sq_pushobject(vm, table);
         sq_pushstring(vm, name, -1);
 
-        // Push the variable offset as a free variable
-        SQUserPointer varPtr = sq_newuserdata(vm, static_cast<SQUnsignedInteger>(varSize));
-        memcpy(varPtr, var, varSize);
-
         // Create the accessor function
-        sq_newclosure(vm, func, 1);
+        SQRAT_VERIFY(SQ_SUCCEEDED(sq_newdirectclosure(vm, func, var, static_cast<SQInteger>(varSize))));
         BindProperty(name, table);
 
         // Add the accessor to the table
@@ -469,6 +479,7 @@ public:
         sq_pushobject(vm, ClassType<C>::getClassData(vm)->classObj); //-V522
         sq_setclassudsize(vm, -1, sizeof(C));
         sq_pop(vm, 1);
+        ClassType<C>::getClassData(vm)->inlineCopy = SQRAT_STD::is_same_v<A, DefaultAllocator<C>>;
         return *this;
     }
 
@@ -517,9 +528,9 @@ public:
             // Initialize TypeTag inheritance chain (once per type)
             TypeTag<C>* tag = TypeTag<C>::get();
             tag->base = TypeTag<B>::get();
-            tag->castToBase = [](SQUserPointer p) -> SQUserPointer {
-                return static_cast<B*>(static_cast<C*>(p));
-            };
+            // HACKHack to workaround downcast problem
+            char *base = reinterpret_cast<char*>(SQ_ALIGNMENT * 0x1000);
+            tag->baseOffset = static_cast<size_t>(base - reinterpret_cast<char*>(static_cast<C*>(reinterpret_cast<B*>(base))));
             TypeTag<B>::get()->hasDerived = true;
             TypeTagBase::allTypeTags().insert(tag);
 

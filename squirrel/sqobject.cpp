@@ -481,6 +481,7 @@ void SQInstance::Mark(SQCollectable **chain)
         for(SQUnsignedInteger i =0; i< nvalues; i++) {
             SQSharedState::MarkObject(_values[i], chain);
         }
+        if(_ext) _ext->Mark(chain);
         // _userpointer guard: skip an instance that never installed a payload.
         if(_class->_markhook && _userpointer) {
             _class->_markhook(_userpointer, chain);

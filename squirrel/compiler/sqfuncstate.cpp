@@ -322,8 +322,11 @@ void SQFuncState::DiscardTarget()
     SQInteger discardedtarget = PopTarget();
     SQInteger size = _instructions.size();
     if(size > 0 && _optimization){
-        SQInstruction &pi = _instructions[size-1];//previous instruction
+        bool isHinted = size > 1 && _instructions[size-1].op == _OP_DATA_NOP && _instructions[size-2].op == _OP_SET_LITERAL;
+        SQInstruction &pi = _instructions[isHinted ? size-2 : size-1];//previous instruction
+
         switch(pi.op) {
+        case _OP_SET_LITERAL:
         case _OP_SETI:case _OP_SETK:case _OP_SET:case _OP_NEWSLOTK:case _OP_NEWSLOT:case _OP_SETOUTER:case _OP_CALL:case _OP_FASTCALL:case _OP_NULLCALL:
             if(pi._arg0 == discardedtarget) {
                 pi._arg0 = 0xFF;

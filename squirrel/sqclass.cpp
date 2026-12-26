@@ -246,10 +246,25 @@ bool SQClass::RegisterProperty(const SQObjectPtr &key, const SQObjectPtr &getter
 }
 
 ///////////////////////////////////////////////////////////////////////
+void SQInstance::SetExt(SQTable *ext)
+{
+    if (ext == _ext)
+        return;
+
+    SQTable *old = _ext;
+    _ext = ext;
+
+    if (ext)
+        __ObjAddRef(ext);
+    if (old)
+        __ObjRelease(old);
+}
+
 void SQInstance::Init(SQSharedState *ss)
 {
     _userpointer = NULL;
     _hook = NULL;
+    _ext = NULL;
     __ObjAddRef(_class);
     INIT_CHAIN();
     ADD_TO_CHAIN(&_sharedstate->_gc_chain, this);
@@ -282,6 +297,7 @@ void SQInstance::Finalize()
     SQUnsignedInteger nvalues = _class->_defaultvalues.size();
     __ObjRelease(_class);
     _NULL_SQOBJECT_VECTOR(_values,nvalues);
+    SetExt(NULL);
 }
 
 SQInstance::~SQInstance()

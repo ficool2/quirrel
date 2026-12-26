@@ -263,6 +263,7 @@ public:
         }
         return false;
     }
+    void SetExt(SQTable *ext);
     void SetMemberField(uint32_t idx, const SQObjectPtr &val) {
         _values[_member_idxi(idx)] = val;
     }
@@ -302,6 +303,7 @@ public:
     SQUserPointer _userpointer;
     SQRELEASEHOOK _hook;
     SQInteger _memsize;
+    SQTable *_ext;
     SQObjectPtr _values[1];
 };
 

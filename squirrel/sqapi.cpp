@@ -1357,6 +1357,19 @@ SQRESULT sq_registerproperty(HSQUIRRELVM v, SQInteger classidx, const char *name
     return SQ_OK;
 }
 
+SQRESULT sq_setinstanceext(HSQUIRRELVM v, SQInteger idx, const HSQOBJECT *table)
+{
+    SQObjectPtr &o = stack_get(v, idx);
+
+    if (sq_type(o) != OT_INSTANCE)
+        return sq_throwerror(v, "the object is not a class instance");
+    if (table && sq_type(*table) != OT_TABLE)
+        return sq_throwerror(v, "only a table can extend an instance");
+
+    _instance(o)->SetExt(table ? _table(*table) : NULL);
+    return SQ_OK;
+}
+
 SQRESULT sq_getinstanceup(HSQUIRRELVM v, SQInteger idx, SQUserPointer *p, SQUserPointer typetag)
 {
     SQObjectPtr &o = stack_get(v, idx);

@@ -682,6 +682,10 @@ bool SQVM::DerefInc(SQInteger op,SQObjectPtr &target, SQObjectPtr &self, SQObjec
         const SQTable::_HashNode *n = classType->_members->_Get(tkey);
         if (n && _isfield(n->val))
             instanceValue = instance->_values + _member_idx(n->val);
+        else if (!n && instance->_ext) {
+            if (SQTable::_HashNode *node = instance->_ext->_Get(tkey))
+                instanceValue = &node->val;
+        }
         else if (n && _isnativefield(n->val)) {
             // read -> arith -> write back for native fields
             instance->GetNativeField(_member_idx(n->val), tmp);
@@ -1558,6 +1562,7 @@ exception_restore:
                         propagate_immutable(from, temp_reg);
                         _Swap(TARGET,temp_reg);
                         continue;
+                    } else if (instance->_ext && memberIdx == 0u && instance->_ext->Get(key, temp_reg)) {
                     } else {
                         SQInteger fb = FallBackGet(from,key,temp_reg);
                         if (SQ_UNLIKELY(fb != SLOT_STATUS_OK)) {
@@ -2542,6 +2547,9 @@ SQInteger SQVM::FallBackGet(const SQObjectPtr &self,const SQObjectPtr &key,SQObj
         if (sq_type(prop->getter) != OT_NULL)
             return CallPropertyGetter(*prop, self, dest) ? SLOT_STATUS_OK : SLOT_STATUS_ERROR;
     }
+    else if (_instance(self)->_ext && _instance(self)->_ext->Get(key, dest)) {
+        return SLOT_STATUS_OK;
+    }
 
     SQObjectPtr closure;
     if(_instance(self)->GetMetaMethod(MT_GET, closure)) {
@@ -2615,6 +2623,10 @@ SQInteger SQVM::FallBackSet(const SQObjectPtr &self,const SQObjectPtr &key,const
         if (sq_type(prop->setter) != OT_NULL)
             return CallPropertySetter(*prop, self, val) ? SLOT_STATUS_OK : SLOT_STATUS_ERROR;
     }
+    else if (_instance(self)->_ext && sq_type(val) != OT_CLOSURE && sq_type(val) != OT_NATIVECLOSURE && _instance(self)->_ext->Set(key, val)) {
+        return SLOT_STATUS_OK;
+    }
+
     SQObjectPtr closure;
     SQObjectPtr t;
     if(_instance(self)->GetMetaMethod(MT_SET, closure)) {

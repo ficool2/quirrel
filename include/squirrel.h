@@ -91,6 +91,8 @@ namespace SQCompilation
 
 #define SQ_MATCHTYPEMASKSTRING (-99999)
 
+#define SQ_HAS_INSTANCE_EXT 1
+
 #define _RT_MASK 0x00FFFFFF
 #define _RAW_TYPE(type) ((type)&_RT_MASK)
 
@@ -384,6 +386,7 @@ SQUIRREL_API SQRESULT sq_setnativeclosuredeclstring(HSQUIRRELVM v,SQInteger idx,
 SQUIRREL_API SQRESULT sq_setnativeclosuresignature(HSQUIRRELVM v,SQInteger idx,const char *signature);
 SQUIRREL_API SQRESULT sq_setobjectdocstring(HSQUIRRELVM v, const HSQOBJECT *obj, const char *docstring);
 SQUIRREL_API SQRESULT sq_setinstanceup(HSQUIRRELVM v, SQInteger idx, SQUserPointer p);
+SQUIRREL_API SQRESULT sq_setinstanceext(HSQUIRRELVM v, SQInteger idx, const HSQOBJECT *table);
 SQUIRREL_API SQRESULT sq_registerproperty(HSQUIRRELVM v, SQInteger classidx, const char *name, const HSQOBJECT *getter, const HSQOBJECT *setter);
 SQUIRREL_API SQRESULT sq_getinstanceup(HSQUIRRELVM v, SQInteger idx, SQUserPointer *p,SQUserPointer typetag);
 SQUIRREL_API SQRESULT sq_setclassudsize(HSQUIRRELVM v, SQInteger idx, SQInteger udsize);

@@ -104,7 +104,7 @@ void DumpInstructions(const StreamCB &stream, SQLineInfosHeader *lineinfos, int 
             continue;
         }
 
-        isHint = inst.op == _OP_SET_LITERAL || inst.op == _OP_GET_LITERAL;
+        isHint = inst.op == _OP_SET_LITERAL || inst.op == _OP_GET_LITERAL || inst.op == _OP_PREPCALLK;
 
         if (inst.op == _OP_LOAD || inst.op == _OP_DLOAD || inst.op == _OP_PREPCALLK || inst.op == _OP_GETK) {
             SQInteger lidx = inst._arg1;

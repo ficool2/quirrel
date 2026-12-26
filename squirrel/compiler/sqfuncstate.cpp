@@ -448,11 +448,22 @@ void SQFuncState::AddInstruction(SQInstruction &i)
             }
         break;
         case _OP_PREPCALL:
+            if( pi.op == _OP_DLOAD && pi._arg2 == i._arg1 && pi._arg0 != i._arg1 && (!IsLocal(pi._arg2))){
+                SQInteger key = pi._arg3;
+                pi.op = _OP_LOAD;
+                pi._arg2 = 0;
+                pi._arg3 = 0;
+                _instructions.push_back(SQInstruction(_OP_PREPCALLK, i._arg0, key, i._arg2, i._arg3));
+                _instructions.push_back(SQInstruction(_OP_DATA_NOP)); // hint
+                return;
+            }
+
             if( pi.op == _OP_LOAD  && pi._arg0 == i._arg1 && (!IsLocal(pi._arg0))){
                 pi.op = _OP_PREPCALLK;
                 pi._arg0 = i._arg0;
                 pi._arg2 = i._arg2;
                 pi._arg3 = i._arg3;
+                _instructions.push_back(SQInstruction(_OP_DATA_NOP)); // hint
                 return;
             }
             break;

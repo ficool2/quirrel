@@ -24,6 +24,8 @@
 //base lib
 void sq_base_register(HSQUIRRELVM v);
 
+SQInteger closure_call(HSQUIRRELVM v);
+
 struct SQExceptionTrap{
     SQExceptionTrap() {}
     SQExceptionTrap(SQInteger ss, SQInteger stackbase,SQInstruction *ip, SQInteger ex_target){ _stacksize = ss; _stackbase = stackbase; _ip = ip; _extarget = ex_target;}

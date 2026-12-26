@@ -1,4 +1,4 @@
-/*
+    /*
     see copyright notice in squirrel.h
 */
 #include "sqpcheader.h"
@@ -1287,6 +1287,14 @@ exception_restore:
                             continue;
                         }
 
+                        // X.f.call(this, ...)
+                        if (_nativeclosure(STK(arg1))->_function == closure_call && arg3 >= 2 &&
+                            sq_type(STK(arg2)) == OT_CLOSURE && !_closure(STK(arg2))->_function->_bgenerator) {
+                            _GUARD(StartCall<debughookPresent>(_closure(STK(arg2)), tgt0, arg3 - 1, _stackbase+arg2+1, false));
+                            RELOAD_IP();
+                            continue;
+                        }
+
                         bool suspend;
                         bool tailcall;
                         _GUARD(CallNative(_nativeclosure(STK(arg1)), arg3, _stackbase+arg2, res, tgt0, suspend, tailcall));
@@ -1397,9 +1405,76 @@ exception_restore:
                     }
                 }
                   continue;
-            SQ_VM_LBL_OP_PREPCALL:
             SQ_VM_LBL_OP_PREPCALLK: {
-                    SQObjectPtr &key = _i_.op == _OP_PREPCALLK?(ci->_literals)[arg1]:STK(arg1);
+                uint64_t *__restrict hintP = ((uint64_t*__restrict )(_ip++)); //-V1032
+                uint64_t hint = *hintP;
+
+                const SQObjectPtr &key = ci->_literals[arg1];
+                SQObjectPtr &o = STK(arg2);
+                SQObjectFlags inherited = sq_objflags(o) & SQOBJ_FLAG_IMMUTABLE;
+
+                const SQObjectPtr *func = NULL;
+
+                if (sq_type(o) == OT_TABLE) {
+                    SQTable *__restrict tbl = _table(o);
+                    uint64_t cid = tbl->_classTypeId;
+
+                    if (SQ_LIKELY(cid)) {
+                        SQTable::_HashNode *node;
+
+                        if (SQ_LIKELY((cid & TBL_CLASS_CLASS_MASK) == (hint & TBL_CLASS_CLASS_MASK))) {
+                            node = tbl->GetNodeFromTypeHint(hint, key);
+                        } else {
+                            node = tbl->_GetStr(_rawval(key), _string(key)->_hash & tbl->_numofnodes_minus_one);
+                            if (node)
+                                *hintP = ((cid & TBL_CLASS_CLASS_MASK) | uint64_t(node - tbl->_nodes));
+                        }
+
+                        if (node && sq_type(node->val) != OT_WEAKREF)
+                            func = &node->val;
+                    }
+                }
+                else {
+                    const SQClass *__restrict cls = sq_type(o) == OT_INSTANCE ? _instance(o)->_class :
+                        sq_type(o) == OT_CLASS ? _class(o) : GetBuiltInClassForType(sq_type(o));
+
+                    uint64_t classTypeId = cls ? cls->lockedTypeId() : 0;
+                    if (SQ_LIKELY(classTypeId)) {
+                        uint32_t memberIdx;
+
+                        if (SQ_LIKELY(SQClass::classTypeFromHint(hint) == classTypeId)) {
+                            memberIdx = uint32_t(hint>>uintptr_t(SQClass::CLASS_BITS));
+                        } else {
+                            if (!cls->_members->GetStrToInt(key, memberIdx))
+                                memberIdx = 0u;
+                            *hintP = ((uint64_t(memberIdx)<<uintptr_t(SQClass::CLASS_BITS))|classTypeId);
+                        }
+
+                        if (SQ_LIKELY((memberIdx & MEMBER_KIND_MASK) == MEMBER_TYPE_METHOD)) {
+                            func = &cls->_methods[_member_idxi(memberIdx)].val;
+                        } else if (memberIdx == 0u && sq_type(o) == OT_INSTANCE && _instance(o)->_ext) {
+                            const SQTable::_HashNode *node = _instance(o)->_ext->_Get(key);
+                            if (node && sq_type(node->val) != OT_WEAKREF)
+                                func = &node->val;
+                        }
+                    }
+                }
+
+                if (SQ_LIKELY(func != NULL)) {
+                    STK(arg3) = o;
+                    assign_get_result(TARGET, *func, inherited);
+                    continue;
+                }
+
+                if (!Get(o, key, temp_reg, 0)) {
+                    SQ_THROW();
+                }
+                STK(arg3) = o;
+                _Swap(TARGET,temp_reg);
+                continue;
+            }
+            SQ_VM_LBL_OP_PREPCALL: {
+                    SQObjectPtr &key = STK(arg1);
                     SQObjectPtr &o = STK(arg2);
                     if (!Get(o, key, temp_reg,0)) {
                         SQ_THROW();

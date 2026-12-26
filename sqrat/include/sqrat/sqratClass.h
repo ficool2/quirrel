@@ -189,6 +189,7 @@ public:
         sq_pushstring(vm, name, -1);
         sq_newclosure(vm, getMethod, 0);
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_setparamscheck(vm, 1, "x")));
+        BindProperty(name, ClassType<C>::getClassData(vm)->getTable);
         if (docstring)
             SQRAT_VERIFY(SQ_SUCCEEDED(sq_setnativeclosuredocstring(vm, -1, docstring)));
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_newslot(vm, -3, false)));
@@ -201,6 +202,7 @@ public:
         sq_pushstring(vm, name, -1);
         sq_newclosure(vm, getMethod, 0);
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_setparamscheck(vm, 1, "x")));
+        BindProperty(name, ClassType<C>::getClassData(vm)->getTable);
         if (docstring)
             SQRAT_VERIFY(SQ_SUCCEEDED(sq_setnativeclosuredocstring(vm, -1, docstring)));
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_newslot(vm, -3, false)));
@@ -210,6 +212,7 @@ public:
         sq_pushstring(vm, name, -1);
         sq_newclosure(vm, setMethod, 0);
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_setparamscheck(vm, 2, "x.")));
+        BindProperty(name, ClassType<C>::getClassData(vm)->setTable);
         if (docstring)
             SQRAT_VERIFY(SQ_SUCCEEDED(sq_setnativeclosuredocstring(vm, -1, docstring)));
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_newslot(vm, -3, false)));
@@ -407,6 +410,24 @@ protected:
         sq_pop(vm, 1);
     }
 
+    // Lets the VM call the accessor on top of the stack directly, rather than through _get and _set
+    void BindProperty(const char* name, const HSQOBJECT &table) {
+        ClassData<C>* cd = ClassType<C>::getClassData(vm);
+
+        HSQOBJECT accessor;
+
+        SQRAT_VERIFY(SQ_SUCCEEDED(sq_getstackobj(vm, -1, &accessor)));
+        SQRAT_VERIFY(SQ_SUCCEEDED(sq_setnativeclosurename(vm, -1, name)));
+
+        bool isGetter = table._unVal.raw == cd->getTable._unVal.raw; //-V522
+
+        sq_pushobject(vm, cd->classObj);
+
+        sq_registerproperty(vm, -1, name, isGetter ? &accessor : nullptr, isGetter ? nullptr : &accessor);
+
+        sq_poptop(vm);
+    }
+
     inline void BindAccessor(const char* name, void* var, size_t varSize, SQFUNCTION func, HSQOBJECT table) {
         // Push the get or set table
         sq_pushobject(vm, table);
@@ -418,6 +439,7 @@ protected:
 
         // Create the accessor function
         sq_newclosure(vm, func, 1);
+        BindProperty(name, table);
 
         // Add the accessor to the table
         SQRAT_VERIFY(SQ_SUCCEEDED(sq_newslot(vm, -3, false)));

@@ -12,7 +12,8 @@
 SQClass::SQClass(SQSharedState *ss, SQClass *base) :
     _defaultvalues(ss->_alloc_ctx),
     _methods(ss->_alloc_ctx),
-    _nativefields(ss->_alloc_ctx)
+    _nativefields(ss->_alloc_ctx),
+    _properties(ss->_alloc_ctx)
 {
     _base = base;
     _typetag = 0;
@@ -32,6 +33,7 @@ SQClass::SQClass(SQSharedState *ss, SQClass *base) :
         _defaultvalues.copy(base->_defaultvalues);
         _methods.copy(base->_methods);
         _nativefields.copy(base->_nativefields);
+        _properties.copy(base->_properties);
         _COPY_VECTOR(_metamethods,base->_metamethods,MT_NUM_METHODS);
         __ObjAddRef(_base);
     }
@@ -46,6 +48,7 @@ void SQClass::Finalize() {
     _NULL_SQOBJECT_VECTOR(_defaultvalues,_defaultvalues.size());
     _methods.resize(0);
     _nativefields.resize(0);
+    _properties.resize(0);
     _NULL_SQOBJECT_VECTOR(_metamethods,MT_NUM_METHODS);
     __ObjRelease(_members);
     if(_base) {
@@ -96,6 +99,8 @@ bool SQClass::NewSlot(SQSharedState *ss,const SQObjectPtr &key,const SQObjectPtr
         }
         if (_isnativefield(temp))
             return false; // native fields cannot be overridden from script
+        if (_isproperty(temp))
+            temp.Null(); // overriding a property replaces slot
     }
     if (_members->CountUsed() >= MEMBER_MAX_COUNT) {
         return false;
@@ -143,6 +148,10 @@ SQInteger SQClass::Next(const SQObjectPtr &refpos, SQObjectPtr &outkey, SQObject
 {
     SQObjectPtr oval;
     SQInteger idx = _members->Next(false,refpos,outkey,oval);
+
+    while(idx != -1 && _isproperty(oval)) // no instance to read them from
+        idx = _members->Next(false,SQObjectPtr(idx),outkey,oval);
+
     if(idx != -1) {
         if(_isfield(oval)) {
             SQObjectPtr &o = _defaultvalues[_member_idx(oval)].val;
@@ -202,6 +211,37 @@ bool SQClass::RegisterNativeField(SQSharedState *ss, const SQObjectPtr &key, uin
     desc.type = type;
     _members->NewSlot(key, SQObjectPtr(_make_native_field_idx(_nativefields.size())));
     _nativefields.push_back(desc);
+    return true;
+}
+
+bool SQClass::RegisterProperty(const SQObjectPtr &key, const SQObjectPtr &getter, const SQObjectPtr &setter)
+{
+    if (isLocked())
+        return false;
+
+    SQObjectPtr temp;
+    if (_members->Get(key, temp)) {
+        if (!_isproperty(temp))
+            return false; // name already taken
+
+        SQPropertyDesc &desc = _properties[_member_idx(temp) - 1];
+        if (sq_type(getter) != OT_NULL)
+            desc.getter = getter;
+
+        if (sq_type(setter) != OT_NULL)
+            desc.setter = setter;
+
+        return true;
+    }
+
+    if (_members->CountUsed() >= MEMBER_MAX_COUNT)
+        return false;
+
+    SQPropertyDesc desc;
+    desc.getter = getter;
+    desc.setter = setter;
+    _properties.push_back(desc);
+    _members->NewSlot(key, SQObjectPtr(SQInteger(MEMBER_TYPE_PROPERTY | _properties.size())));
     return true;
 }
 

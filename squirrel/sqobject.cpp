@@ -466,6 +466,10 @@ void SQClass::Mark(SQCollectable **chain)
         for(SQUnsignedInteger k =0; k< MT_NUM_METHODS; k++) {
             SQSharedState::MarkObject(_metamethods[k], chain);
         }
+        for(SQUnsignedInteger p =0; p< _properties.size(); p++) {
+            SQSharedState::MarkObject(_properties[p].getter, chain);
+            SQSharedState::MarkObject(_properties[p].setter, chain);
+        }
     END_MARK()
 }
 

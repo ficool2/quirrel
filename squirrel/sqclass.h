@@ -18,6 +18,7 @@ struct SQClassMember {
 typedef sqvector<SQClassMember> SQClassMemberVec;
 
 #define MEMBER_MAX_COUNT_BIT_SHIFT 22
+#define MEMBER_TYPE_PROPERTY (0x00<<MEMBER_MAX_COUNT_BIT_SHIFT)
 #define MEMBER_TYPE_FIELD (0x01<<MEMBER_MAX_COUNT_BIT_SHIFT)
 #define MEMBER_TYPE_METHOD (0x02<<MEMBER_MAX_COUNT_BIT_SHIFT)
 #define MEMBER_TYPE_NATIVE_FIELD (0x03<<MEMBER_MAX_COUNT_BIT_SHIFT)
@@ -28,9 +29,11 @@ typedef sqvector<SQClassMember> SQClassMemberVec;
 // (0x03 & 0x01) != 0, so bitwise AND would match NATIVE_FIELD as FIELD.
 #define _isfieldi(o) (((o)&MEMBER_KIND_MASK) == MEMBER_TYPE_FIELD)
 #define _isnativefieldi(o) (((o)&MEMBER_KIND_MASK) == MEMBER_TYPE_NATIVE_FIELD)
+#define _ispropertyi(o) (((o)&MEMBER_KIND_MASK) == MEMBER_TYPE_PROPERTY)
 #define _member_idxi(o) ((o)&MEMBER_MAX_COUNT)
 #define _isfield(o) (_isfieldi(_integer(o)))
 #define _isnativefield(o) (_isnativefieldi(_integer(o)))
+#define _isproperty(o) (_ispropertyi(_integer(o)))
 #define _make_method_idx(i) ((SQInteger)(MEMBER_TYPE_METHOD|(i)))
 #define _make_field_idx(i) ((SQInteger)(MEMBER_TYPE_FIELD|(i)))
 #define _make_native_field_idx(i) ((SQInteger)(MEMBER_TYPE_NATIVE_FIELD|(i)))
@@ -43,6 +46,11 @@ struct SQNativeFieldDesc {
     uint8_t type;       // SQNFT_* constant
 };
 
+struct SQPropertyDesc {
+    SQObjectPtr getter;
+    SQObjectPtr setter;
+};
+
 struct SQClass : public CHAINABLE_OBJ
 {
     SQClass(SQSharedState *ss, SQClass *base);
@@ -51,8 +59,23 @@ public:
     ~SQClass();
     bool NewSlot(SQSharedState *ss, const SQObjectPtr &key,const SQObjectPtr &val,bool bstatic);
     bool RegisterNativeField(SQSharedState *ss, const SQObjectPtr &key, uint16_t offset, uint8_t type);
+
+    bool RegisterProperty(const SQObjectPtr &key, const SQObjectPtr &getter, const SQObjectPtr &setter);
+    const SQPropertyDesc &GetProperty(uint32_t memberIdx) const { return _properties[_member_idxi(memberIdx) - 1]; }
+    const SQPropertyDesc *FindProperty(const SQObjectPtr &key) const {
+        uint32_t idx;
+        if (_properties.size() == 0 || sq_type(key) != OT_STRING || !_members->GetStrToInt(key, idx))
+            return NULL;
+
+        return _ispropertyi(idx) ? &GetProperty(idx) : NULL;
+    }
+
     bool Get(const SQObjectPtr &key,SQObjectPtr &val) const {
         if(_members->Get(key,val)) {
+            if(_isproperty(val)) {
+                val.Null(); // no instance context
+                return false;
+            }
             if(_isfield(val)) {
                 SQObjectPtr &o = _defaultvalues[_member_idx(val)].val;
                 val = _realval(o);
@@ -70,6 +93,10 @@ public:
     // for compiler use
     bool GetStr(const char *key, int keylen, SQObjectPtr &val) const {
         if(_members->GetStr(key, keylen, val)) {
+            if(_isproperty(val)) {
+                val.Null();
+                return false;
+            }
             if(_isfield(val)) {
                 SQObjectPtr &o = _defaultvalues[_member_idx(val)].val;
                 val = _realval(o);
@@ -120,6 +147,7 @@ public:
     SQClassMemberVec _defaultvalues;
     SQClassMemberVec _methods;
     sqvector<SQNativeFieldDesc> _nativefields;
+    sqvector<SQPropertyDesc> _properties;
     SQObjectPtr _metamethods[MT_NUM_METHODS];
     SQUserPointer _typetag;
     SQObjectPtr _name;
@@ -226,6 +254,10 @@ public:
     }
     bool Get(const SQObjectPtr &key,SQObjectPtr &val) const {
         if(_class->_members->Get(key,val)) {
+            if(_isproperty(val)) {
+                val.Null();
+                return false;
+            }
             GetMember(_integer(val), val);
             return true;
         }

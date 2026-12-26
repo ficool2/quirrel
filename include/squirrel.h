@@ -384,6 +384,7 @@ SQUIRREL_API SQRESULT sq_setnativeclosuredeclstring(HSQUIRRELVM v,SQInteger idx,
 SQUIRREL_API SQRESULT sq_setnativeclosuresignature(HSQUIRRELVM v,SQInteger idx,const char *signature);
 SQUIRREL_API SQRESULT sq_setobjectdocstring(HSQUIRRELVM v, const HSQOBJECT *obj, const char *docstring);
 SQUIRREL_API SQRESULT sq_setinstanceup(HSQUIRRELVM v, SQInteger idx, SQUserPointer p);
+SQUIRREL_API SQRESULT sq_registerproperty(HSQUIRRELVM v, SQInteger classidx, const char *name, const HSQOBJECT *getter, const HSQOBJECT *setter);
 SQUIRREL_API SQRESULT sq_getinstanceup(HSQUIRRELVM v, SQInteger idx, SQUserPointer *p,SQUserPointer typetag);
 SQUIRREL_API SQRESULT sq_setclassudsize(HSQUIRRELVM v, SQInteger idx, SQInteger udsize);
 SQUIRREL_API SQRESULT sq_newclass(HSQUIRRELVM v,SQBool hasbase);

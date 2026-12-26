@@ -1339,6 +1339,24 @@ SQRESULT sq_getnativefieldinfo(HSQUIRRELVM v, SQInteger classidx,
     return SQ_OK;
 }
 
+SQRESULT sq_registerproperty(HSQUIRRELVM v, SQInteger classidx, const char *name,
+    const HSQOBJECT *getter, const HSQOBJECT *setter)
+{
+    SQObjectPtr &o = stack_get(v, classidx);
+
+    if (sq_type(o) != OT_CLASS)
+        return sq_throwerror(v, "the object is not a class");
+
+    if ((getter && sq_type(*getter) != OT_NATIVECLOSURE) || (setter && sq_type(*setter) != OT_NATIVECLOSURE))
+        return sq_throwerror(v, "a property accessor has to be a native closure");
+
+    SQObjectPtr key(SQString::Create(_ss(v), name));
+    if (!_class(o)->RegisterProperty(key, getter ? SQObjectPtr(*getter) : SQObjectPtr(), setter ? SQObjectPtr(*setter) : SQObjectPtr()))
+        return sq_throwerror(v, "failed to register property");
+
+    return SQ_OK;
+}
+
 SQRESULT sq_getinstanceup(HSQUIRRELVM v, SQInteger idx, SQUserPointer *p, SQUserPointer typetag)
 {
     SQObjectPtr &o = stack_get(v, idx);
@@ -1864,7 +1882,7 @@ SQRESULT sq_getmemberhandle(HSQUIRRELVM v,SQInteger idx,HSQMEMBERHANDLE *handle)
     SQObjectPtr &key = stack_get(v,-1);
     SQTable *m = _class(*o)->_members;
     SQObjectPtr val;
-    if(m->Get(key,val)) {
+    if(m->Get(key,val) && !_isproperty(val)) {
         handle->_static = !(_isfield(val) || _isnativefield(val));
         handle->_isNativeField = _isnativefield(val);
         handle->_index = _member_idx(val);

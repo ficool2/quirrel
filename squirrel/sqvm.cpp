@@ -1454,13 +1454,13 @@ exception_restore:
                             memberIdx = 0u;
                         } else {
                             uint32_t kind = memberIdx & MEMBER_KIND_MASK;
-                            if (kind != MEMBER_TYPE_FIELD && kind != MEMBER_TYPE_NATIVE_FIELD)
+                            if (kind == MEMBER_TYPE_METHOD)
                                 memberIdx = 0u;
                         }
                         //store hint back
                         *hintP = ((uint64_t(memberIdx)<<uintptr_t(SQClass::CLASS_BITS))|classTypeId);
                     }
-                    if (SQ_LIKELY(memberIdx != 0u))
+                    if (SQ_LIKELY(!_ispropertyi(memberIdx)))
                     {
                         if (_isfieldi(memberIdx))
                             instance->SetMemberField(memberIdx, val);
@@ -1549,9 +1549,15 @@ exception_restore:
                         //store hint back
                         *hintP = ((uint64_t(memberIdx)<<uintptr_t(SQClass::CLASS_BITS))|classTypeId);
                     }
-                    if (SQ_LIKELY(memberIdx != 0u))
+                    if (SQ_LIKELY(!_ispropertyi(memberIdx)))
                     {
                         instance->GetMember(memberIdx, temp_reg);
+                    } else if (memberIdx != 0u && sq_type(classType->GetProperty(memberIdx).getter) != OT_NULL) {
+                        SYNC_IP();
+                        _GUARD(CallPropertyGetter(classType->GetProperty(memberIdx), from, temp_reg));
+                        propagate_immutable(from, temp_reg);
+                        _Swap(TARGET,temp_reg);
+                        continue;
                     } else {
                         SQInteger fb = FallBackGet(from,key,temp_reg);
                         if (SQ_UNLIKELY(fb != SLOT_STATUS_OK)) {
@@ -2499,8 +2505,44 @@ bool SQVM::InvokeTypeMethod(const SQObjectPtr &self,const SQObjectPtr &key,SQObj
 }
 
 
+inline bool SQVM::CallAccessor(SQNativeClosure *accessor, const SQObjectPtr &self, const SQObjectPtr *val, SQObjectPtr &dest)
+{
+    SQObjectPtr res;
+    _nmetamethodscall++;
+    AutoDec ad(&_nmetamethodscall);
+
+    SQInteger base = _top;
+    Push(self);
+    if (val)
+        Push(*val);
+
+    bool suspend, tailcall;
+    bool ok = CallNative(accessor, _top - base, base, res, -2, suspend, tailcall);
+    Pop(_top - base);
+
+    if (ok)
+        _Swap(dest, res);
+    return ok;
+}
+
+bool SQVM::CallPropertyGetter(const SQPropertyDesc &prop, const SQObjectPtr &self, SQObjectPtr &dest)
+{
+    return CallAccessor(_nativeclosure(prop.getter), self, NULL, dest);
+}
+
+bool SQVM::CallPropertySetter(const SQPropertyDesc &prop, const SQObjectPtr &self, const SQObjectPtr &val)
+{
+    SQObjectPtr res;
+    return CallAccessor(_nativeclosure(prop.setter), self, &val, res);
+}
+
 SQInteger SQVM::FallBackGet(const SQObjectPtr &self,const SQObjectPtr &key,SQObjectPtr &dest)
 {
+    if (const SQPropertyDesc *prop = _instance(self)->_class->FindProperty(key)) {
+        if (sq_type(prop->getter) != OT_NULL)
+            return CallPropertyGetter(*prop, self, dest) ? SLOT_STATUS_OK : SLOT_STATUS_ERROR;
+    }
+
     SQObjectPtr closure;
     if(_instance(self)->GetMetaMethod(MT_GET, closure)) {
         Push(self);Push(key);
@@ -2569,6 +2611,10 @@ bool SQVM::Set(const SQObjectPtr &self,const SQObjectPtr &key,const SQObjectPtr 
 
 SQInteger SQVM::FallBackSet(const SQObjectPtr &self,const SQObjectPtr &key,const SQObjectPtr &val)
 {
+    if (const SQPropertyDesc *prop = _instance(self)->_class->FindProperty(key)) {
+        if (sq_type(prop->setter) != OT_NULL)
+            return CallPropertySetter(*prop, self, val) ? SLOT_STATUS_OK : SLOT_STATUS_ERROR;
+    }
     SQObjectPtr closure;
     SQObjectPtr t;
     if(_instance(self)->GetMetaMethod(MT_SET, closure)) {

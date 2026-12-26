@@ -39,6 +39,8 @@ struct SQExceptionTrap{
 
 typedef sqvector<SQExceptionTrap> ExceptionsTraps;
 
+struct SQPropertyDesc;
+
 struct SQVM : public CHAINABLE_OBJ
 {
     struct CallInfo{
@@ -88,6 +90,9 @@ public:
     void CallErrorHandler(const SQObjectPtr &e, const SQObjectPtr &trace);
     SQInteger GetImpl(const SQObjectPtr &self, const SQObjectPtr &key, SQObjectPtr &dest, SQUnsignedInteger getflags);
     bool Get(const SQObjectPtr &self, const SQObjectPtr &key, SQObjectPtr &dest, SQUnsignedInteger getflags);
+    bool CallAccessor(SQNativeClosure *accessor, const SQObjectPtr &self, const SQObjectPtr *val, SQObjectPtr &dest);
+    bool CallPropertyGetter(const SQPropertyDesc &prop, const SQObjectPtr &self, SQObjectPtr &dest);
+    bool CallPropertySetter(const SQPropertyDesc &prop, const SQObjectPtr &self, const SQObjectPtr &val);
     SQInteger FallBackGet(const SQObjectPtr &self,const SQObjectPtr &key,SQObjectPtr &dest);
     bool InvokeTypeMethod(const SQObjectPtr &self,const SQObjectPtr &key,SQObjectPtr &dest);
     SQClass* GetBuiltInClassForType(SQObjectType type);

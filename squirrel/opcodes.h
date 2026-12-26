@@ -28,6 +28,11 @@ enum CompArithOP {
     COMPARITH_BW_USHIFTR = 'u'
 };
 
+enum JEqFlags {
+    JEQ_LITERAL = 1,
+    JEQ_IF_EQUAL = 2
+};
+
 enum CmpRel {
     CMP_REL_LESS = 1,
     CMP_REL_EQUAL = 2,
@@ -104,6 +109,7 @@ enum AppendArrayType {
     SQ_OPCODE(_OP_JCMPF) \
     SQ_OPCODE(_OP_JCMPK) \
     SQ_OPCODE(_OP_JZ) \
+    SQ_OPCODE(_OP_JEQ) \
     SQ_OPCODE(_OP_SETOUTER) \
     SQ_OPCODE(_OP_GETOUTER) \
     SQ_OPCODE(_OP_NEWOBJ) \

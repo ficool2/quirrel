@@ -20,6 +20,8 @@ private:
     void optimizeConstFolding();
     void optimizeJumpFolding();
     void optimizeEmptyJumps();
+    void optimizeLogicalJumps();
+    void optimizeConditions();
     enum class JumpArg : uint8_t {JUMP_ARG1, JUMP_ARG0};
     struct Jump {
         int originalInstructionIndex;

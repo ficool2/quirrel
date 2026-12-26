@@ -335,6 +335,32 @@ void SQFuncState::DiscardTarget()
     }
 }
 
+bool SQFuncState::FuseConditionWithJZ(SQInstruction &cond, const SQInstruction &jz)
+{
+    if (cond._arg0 != jz._arg0)
+        return false;
+
+    if (cond.op == _OP_NOT) {
+        cond.op = _OP_JZ;
+        cond._arg0 = (unsigned char)cond._arg1;
+        cond._arg2 = jz._arg2 ? 0 : 1;
+        cond._arg3 = 0;
+        cond._arg1 = jz._arg1;
+        return true;
+    }
+
+    if ((cond.op == _OP_EQ || cond.op == _OP_NE) && cond._arg1 >= 0 && cond._arg1 <= 0xFF) {
+        bool jumpIfEqual = (cond.op == _OP_EQ) == (jz._arg2 != 0);
+        cond.op = _OP_JEQ;
+        cond._arg0 = (unsigned char)cond._arg1;
+        cond._arg3 = (cond._arg3 ? JEQ_LITERAL : 0) | (jumpIfEqual ? JEQ_IF_EQUAL : 0);
+        cond._arg1 = jz._arg1;
+        return true;
+    }
+
+    return false;
+}
+
 void SQFuncState::AddInstruction(SQInstruction &i)
 {
     // An operand (stack slot or literal) may have failed to allocate.
@@ -368,6 +394,10 @@ void SQFuncState::AddInstruction(SQInstruction &i)
                 pi._arg3 = trueRels | jumpOnTrue;
                 return;
             }
+
+            if (!IsLocal(pi._arg0) && FuseConditionWithJZ(pi, i))
+                return;
+
             break;
         }
         case _OP_SET:

@@ -582,6 +582,19 @@ void DumpInstructions(const StreamCB &stream, SQLineInfosHeader *lineinfos, int 
                     streamprintf(stream, "  // if not r%d jump to %d", int(inst._arg0), i + inst._arg1 + 1);
                 break;
 
+            case _OP_JEQ:
+                streamprintf(stream, "  // if r%d %s ", int(inst._arg2), (inst._arg3 & JEQ_IF_EQUAL) ? "==" : "!=");
+
+                if (!(inst._arg3 & JEQ_LITERAL))
+                    streamprintf(stream, "r%d", int(inst._arg0));
+                else if (unsigned(inst._arg0) < unsigned(_nliterals))
+                    DumpLiteral(stream, _literals[inst._arg0]);
+                else
+                    streamprintf(stream, "?");
+
+                streamprintf(stream, " jump to %d", i + inst._arg1 + 1);
+                break;
+
             case _OP_JCMP: {
                 const char *cmpop = "?";
                 bool negate = !(inst._arg3 >> 3);

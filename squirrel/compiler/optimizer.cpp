@@ -386,7 +386,7 @@ void SQOptimizer::optimizeJumpFolding()
         changed = false;
         for (int i = 0; i < instr.size(); i++) {
             int op = instr[i].op;
-            if (op == _OP_JMP || op == _OP_JCMP || op == _OP_JCMPK || op == _OP_JZ || op == _OP_AND || op == _OP_OR || op == _OP_PUSHTRAP) {
+            if (op == _OP_JMP || op == _OP_JCMP || op == _OP_JCMPK || op == _OP_JZ || op == _OP_JEQ || op == _OP_AND || op == _OP_OR || op == _OP_PUSHTRAP) {
                 int to = (i + instr[i]._arg1 + 1);
                 if (instr[to].op == _OP_JMP) {
                     changed = true;
@@ -434,8 +434,53 @@ void SQOptimizer::optimizeEmptyJumps()
     }
 }
 
+void SQOptimizer::optimizeLogicalJumps()
+{
+    SQInstructionVec & instr = fs->_instructions;
+
+    // Go backwards so that a chain finds its end already converted
+    for (int i = int(instr.size()) - 1; i >= 0; i--) {
+        SQInstruction & ins = instr[i];
+        if (ins.op != _OP_AND && ins.op != _OP_OR)
+            continue;
+
+        if (isLocalVarRegister(ins._arg0, i))
+            continue;
+
+        int to = i + ins._arg1 + 1;
+        if (to >= int(instr.size()) || instr[to].op != _OP_JZ || instr[to]._arg0 != ins._arg0)
+            continue;
+
+        bool value = ins.op == _OP_OR;
+        bool jumpTaken = value == (instr[to]._arg2 != 0);
+
+        ins._arg1 += jumpTaken ? instr[to]._arg1 + 1 : 1;
+        ins.op = _OP_JZ;
+        ins._arg0 = ins._arg2;
+        ins._arg2 = value ? 1 : 0;
+        ins._arg3 = 0;
+    }
+}
+
+void SQOptimizer::optimizeConditions()
+{
+    SQInstructionVec & instr = fs->_instructions;
+    for (int i = 0; i + 1 < instr.size(); i++) {
+        if (instr[i + 1].op != _OP_JZ || isUnsafeRange(i, 2) || isLocalVarRegister(instr[i]._arg0, i))
+            continue;
+
+        SQInstruction cond = instr[i];
+        if (SQFuncState::FuseConditionWithJZ(cond, instr[i + 1])) {
+            instr[i] = cond;
+            cutRange(i, 2, 1);
+        }
+    }
+}
+
 void SQOptimizer::optimize()
 {
+    optimizeLogicalJumps();
+
     codeChanged = true;
     for (int pass = 0; pass < 2 && codeChanged; pass++) {
         jumps.resize(0);
@@ -446,6 +491,7 @@ void SQOptimizer::optimize()
                 case _OP_JCMP:
                 case _OP_JCMPK:
                 case _OP_JZ:
+                case _OP_JEQ:
                 case _OP_AND:
                 case _OP_OR:
                 case _OP_PUSHTRAP:
@@ -468,6 +514,7 @@ void SQOptimizer::optimize()
 
         codeChanged = false;
         optimizeConstFolding();
+        optimizeConditions();
         optimizeEmptyJumps();
 
         if (codeChanged)

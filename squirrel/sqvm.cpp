@@ -1831,6 +1831,12 @@ exception_restore:
                   _ip+=(sarg1);
               }
             } continue;
+            SQ_VM_LBL_OP_JEQ:
+                if (IsEqual(STK(arg2), (arg3 & JEQ_LITERAL) ? ci->_literals[arg0] : STK(arg0)) == ((arg3 & JEQ_IF_EQUAL) != 0)) {
+                    SQ_WATCHDOG_CHECK();
+                    _ip += sarg1;
+                }
+                continue;
             SQ_VM_LBL_OP_GETOUTER: {
                 SQClosure *cur_cls = _closure(ci->_closure);
                 TARGET = cur_cls->OuterValue(arg1);

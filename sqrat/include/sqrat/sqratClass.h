@@ -483,6 +483,15 @@ public:
         return *this;
     }
 
+    /// Lets the VM do + - * on a class of 3 floats without calling its metamethods (see sq_setclassvec3)
+    Class& Vec3Arith(SQInteger flags) {
+        static_assert(sizeof(C) == 3 * sizeof(float) && SQRAT_STD::is_trivially_destructible<C>::value, "not 3 floats");
+        sq_pushobject(vm, ClassType<C>::getClassData(vm)->classObj);
+        SQRAT_VERIFY(SQ_SUCCEEDED(sq_setclassvec3(vm, -1, flags)));
+        sq_poptop(vm);
+        return *this;
+    }
+
     Class& Ctor() {
         return BindConstructor(A::iNew, 0);
     }

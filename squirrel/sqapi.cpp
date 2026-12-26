@@ -410,6 +410,18 @@ SQRESULT sq_obj_getinstanceup(const HSQOBJECT *obj, SQUserPointer *p,
     return getinstanceup_impl(_instance(*obj), p, typetag);
 }
 
+SQRESULT sq_setclassvec3(HSQUIRRELVM v, SQInteger idx, SQInteger flags)
+{
+    SQObjectPtr &o = stack_get(v, idx);
+    if (sq_type(o) != OT_CLASS)
+        return sq_throwerror(v, "the object is not a class");
+    if (_class(o)->_udsize < SQInteger(3 * sizeof(float)))
+        return sq_throwerror(v, "a vec3 class requires inline userdata (call sq_setclassudsize first)");
+
+    _class(o)->_vec3 = flags;
+    return SQ_OK;
+}
+
 SQUserPointer sq_pushinlineinstance(HSQUIRRELVM v, const HSQOBJECT *cls, SQRELEASEHOOK hook)
 {
     if (sq_type(*cls) != OT_CLASS || _class(*cls)->_udsize <= 0)

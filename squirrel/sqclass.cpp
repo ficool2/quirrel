@@ -20,6 +20,7 @@ SQClass::SQClass(SQSharedState *ss, SQClass *base) :
     _hook = NULL;
     _markhook = NULL;
     _udsize = 0;
+    _vec3 = 0;
     _constructoridx = -1;
     _lockedTypeId = 0;
     _docstring_id = 0;

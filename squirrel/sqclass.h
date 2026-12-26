@@ -158,6 +158,7 @@ public:
     uint64_t _lockedTypeId;
     SQUnsignedInteger32 _docstring_id : 24;
     SQUnsignedInteger32 _is_builtin_type : 1;
+    SQUnsignedInteger32 _vec3 : 3; // SQ_VEC3 flags
     SQObjectType _builtin_type_id;  // only valid if _is_builtin_type is true
 };
 

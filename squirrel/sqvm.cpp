@@ -214,8 +214,58 @@ SQVM::~SQVM()
     REMOVE_FROM_CHAIN(&_ss(this)->_gc_chain,this);
 }
 
+inline bool SQVM::Vec3Arith(SQInteger op,const SQObjectPtr &o1,const SQObjectPtr &o2,SQObjectPtr &dest)
+{
+    if (sq_type(o1) != OT_INSTANCE)
+        return false;
+
+    SQClass *cls = _instance(o1)->_class;
+    const float *a = (const float *)_instance(o1)->_userpointer;
+    if (!cls->_vec3 || !a)
+        return false;
+
+    float b[3];
+    if (sq_type(o2) == OT_INSTANCE) {
+        const float *other = (const float *)_instance(o2)->_userpointer;
+        if (_instance(o2)->_class != cls || !other || (op == '*' && !(cls->_vec3 & SQ_VEC3_MUL_VEC)))
+            return false;
+
+        b[0] = other[0]; b[1] = other[1]; b[2] = other[2];
+    }
+    else if (sq_isnumeric(o2) && (op == '*' || (cls->_vec3 & SQ_VEC3_ADD_NUMBER))) {
+        b[0] = b[1] = b[2] = (float)tofloat(o2);
+    }
+    else {
+        return false;
+    }
+
+    float res[3];
+    switch (op) {
+        case '+': res[0] = a[0] + b[0]; res[1] = a[1] + b[1]; res[2] = a[2] + b[2]; break;
+        case '-': res[0] = a[0] - b[0]; res[1] = a[1] - b[1]; res[2] = a[2] - b[2]; break;
+        case '*': res[0] = a[0] * b[0]; res[1] = a[1] * b[1]; res[2] = a[2] * b[2]; break;
+        default: return false;
+    }
+
+    SQInstance *target = sq_type(dest) == OT_INSTANCE ? _instance(dest) : NULL;
+    if (target && target->_class == cls && target->_uiRef == 1 && !target->_weakref && !target->_ext &&
+        target->_userpointer == target->_inlineud() && cls->_defaultvalues.size() == 0) {
+        dest._flags = 0;
+    }
+    else {
+        target = SQInstance::Create(_ss(this), cls);
+        dest = target;
+    }
+
+    memcpy(target->_userpointer, res, sizeof(res));
+    return true;
+}
+
 bool SQVM::ArithMetaMethod(SQInteger op,const SQObjectPtr &o1,const SQObjectPtr &o2,SQObjectPtr &dest)
 {
+    if (Vec3Arith(op, o1, o2, dest))
+        return true;
+
     SQMetaMethod mm;
     switch(op){
         case '+': mm=MT_ADD; break;
